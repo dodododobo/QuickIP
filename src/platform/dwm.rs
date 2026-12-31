@@ -1,18 +1,14 @@
-//! Windows 11 native titlebar dark/light mode + standard Mica backdrop (`DWMSBT_MAINWINDOW`).
+//! Windows 11 native titlebar dark/light mode & Mica titlebar sync.
 
 #[cfg(windows)]
 pub fn apply_winui_mica(frame: &eframe::Frame, dark: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{
-        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
-    };
-    use windows::Win32::UI::Controls::MARGINS;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 
     const DWMWA_USE_IMMERSIVE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
-    const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(38);
-    const DWMSBT_MAINWINDOW: i32 = 2; // Windows 11 standard Mica
+    const DWMWA_CAPTION_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(35);
 
     let Ok(handle) = frame.window_handle() else {
         return;
@@ -31,20 +27,14 @@ pub fn apply_winui_mica(frame: &eframe::Frame, dark: bool) {
             std::mem::size_of::<i32>() as u32,
         );
 
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-
-        let backdrop = DWMSBT_MAINWINDOW;
+        // Match native Windows 11 titlebar color seamlessly to WinUI 3 shell_bg (#EEF2F7 light / #1E2024 dark)
+        // DWMWA_CAPTION_COLOR expects COLORREF (0x00BBGGRR)
+        let caption_color: u32 = if dark { 0x0024_201E } else { 0x00F7_F2EE };
         let _ = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            (&backdrop as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
+            DWMWA_CAPTION_COLOR,
+            (&caption_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
         );
     }
 }

@@ -12,7 +12,9 @@ use crate::platform::{TrayEvent, TrayStatus};
 use crate::ui::quick_panel::{
     show_quick_panel_viewport, QuickPanelAction, QuickPanelState, TempIpMode,
 };
-use crate::ui::theme::{configure_fonts, settings_card, winui_seg_btn, WinUiPalette};
+use crate::ui::theme::{
+    compact_badge, configure_fonts, settings_card, winui_seg_btn, WinUiPalette,
+};
 use egui::{
     pos2, vec2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, ViewportCommand,
 };
@@ -519,11 +521,6 @@ impl QuickIpApp {
 }
 
 impl eframe::App for QuickIpApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Transparent clear so Windows 11 native Mica composites cleanly behind the window
-        [0.0, 0.0, 0.0, 0.0]
-    }
-
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.start_hidden_in_tray && !self.applied_initial_hide {
             self.applied_initial_hide = true;
@@ -551,16 +548,12 @@ impl eframe::App for QuickIpApp {
         let palette = WinUiPalette::new(dark);
         palette.apply_to_egui(ctx);
 
-        // Paint subtle Mica veil across background
-        ctx.layer_painter(egui::LayerId::background())
-            .rect_filled(ctx.screen_rect(), 0.0, palette.mica_veil);
-
         // 1. Top Compact Adapter Header (Proposal B)
         egui::TopBottomPanel::top("winui_b_header")
-            .exact_height(54.0)
+            .exact_height(52.0)
             .frame(
                 Frame::new()
-                    .fill(Color32::TRANSPARENT)
+                    .fill(palette.shell_bg)
                     .stroke(Stroke::new(1.0_f32, palette.divider))
                     .inner_margin(Margin::symmetric(18, 0)),
             )
@@ -613,13 +606,7 @@ impl eframe::App for QuickIpApp {
                                 "● 未连接".to_string(),
                             )
                         };
-                        Frame::new()
-                            .fill(bg)
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(label).size(12.0).color(fg));
-                            });
+                        compact_badge(ui, &label, bg, fg);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -654,7 +641,7 @@ impl eframe::App for QuickIpApp {
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(Color32::TRANSPARENT)
+                    .fill(palette.shell_bg)
                     .stroke(Stroke::new(1.0_f32, palette.divider))
                     .inner_margin(Margin::same(14)),
             )
@@ -694,7 +681,7 @@ impl eframe::App for QuickIpApp {
                 ui.add_space(8.0);
 
                 // Profile list (WinUI 3 NavigationView style with 3px left accent pill)
-                let list_h = (ui.available_height() - 210.0).max(150.0);
+                let list_h = (ui.available_height() - 214.0).max(150.0);
                 egui::ScrollArea::vertical()
                     .id_salt("winui_b_profiles_scroll")
                     .max_height(list_h)
@@ -719,6 +706,10 @@ impl eframe::App for QuickIpApp {
 
                         let list = self.profiles.clone();
                         for (idx, prof) in list.iter().enumerate() {
+                            // Avoid showing a duplicate "自动获取" entry from v1.1 profiles.json
+                            if prof.dhcp && prof.dns.is_empty() && prof.name.trim() == "自动获取" {
+                                continue;
+                            }
                             let detail = if prof.dhcp {
                                 "自动获取 (DHCP)".to_string()
                             } else {
@@ -1114,13 +1105,16 @@ impl eframe::App for QuickIpApp {
                             let mask_w = 165.0;
                             let ip_w = (ui.available_width() - mask_w - 50.0).max(160.0);
                             ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    [ip_w, 18.0],
-                                    egui::Label::new(
-                                        RichText::new("IPv4 地址")
-                                            .size(12.0)
-                                            .color(palette.text_secondary),
-                                    ),
+                                ui.allocate_ui_with_layout(
+                                    vec2(ip_w, 18.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("IPv4 地址")
+                                                .size(12.0)
+                                                .color(palette.text_secondary),
+                                        );
+                                    },
                                 );
                                 ui.label(
                                     RichText::new("子网掩码或前缀")
@@ -1541,13 +1535,7 @@ fn winui_profile_item(
                 );
                 if active {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        Frame::new()
-                            .fill(palette.success_bg)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(5, 1))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("生效").size(10.5).color(palette.success));
-                            });
+                        compact_badge(ui, "生效", palette.success_bg, palette.success);
                     });
                 }
             });

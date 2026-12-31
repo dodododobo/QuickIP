@@ -6,6 +6,7 @@ mod platform;
 mod ui;
 
 use crate::platform::system::acquire_single_instance;
+use crate::ui::theme::build_app_icon;
 use crate::ui::QuickIpApp;
 
 fn main() -> eframe::Result<()> {
@@ -19,9 +20,9 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("QuickIP")
+            .with_icon(build_app_icon())
             .with_inner_size([940.0, 650.0])
-            .with_min_inner_size([820.0, 560.0])
-            .with_transparent(true),
+            .with_min_inner_size([820.0, 560.0]),
         ..Default::default()
     };
 
