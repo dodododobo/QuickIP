@@ -1,0 +1,43 @@
+name: Build QuickIP v2.0 (Windows x64)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --target x86_64-pc-windows-msvc
+
+      - name: Build single-file Release EXE
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Prepare QuickIP.exe
+        shell: pwsh
+        run: |
+          Copy-Item "target\x86_64-pc-windows-msvc\release\QuickIP.exe" ".\QuickIP.exe"
+          Get-Item ".\QuickIP.exe" | Select-Object Name, Length
+
+      - name: Upload QuickIP.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuickIP-v2.0-win64
+          path: QuickIP.exe
+          if-no-files-found: error
