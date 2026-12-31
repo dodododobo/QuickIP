@@ -232,6 +232,7 @@ impl Storage {
         Self::new(target)
     }
 
+    #[allow(dead_code)]
     pub fn folder(&self) -> &Path {
         &self.folder
     }
@@ -278,12 +279,14 @@ impl Storage {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn export_profiles_to(&self, dest: &Path, profiles: &[NetConfig]) -> Result<(), String> {
         let json = serde_json::to_string_pretty(profiles)
             .map_err(|e| format!("序列化方案失败：{e}"))?;
         fs::write(dest, json).map_err(|e| format!("导出方案失败：{e}"))
     }
 
+    #[allow(dead_code)]
     pub fn import_profiles_from(&self, src: &Path) -> Result<Vec<NetConfig>, String> {
         let raw = fs::read_to_string(src).map_err(|e| format!("读取导入文件失败：{e}"))?;
         let trimmed = raw.trim_start_matches('\u{feff}');

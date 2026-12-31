@@ -1,4 +1,5 @@
-//! Native Windows system tray icon via Shell_NotifyIconW with dynamic status colors and popup menu.
+//! Native Windows system tray icon via Shell_NotifyIconW with dynamic status colors,
+//! single/double-click debouncing, monitor work-area anchor capture, and popup menu.
 
 use crate::platform::{TrayEvent, TrayStatus};
 use std::sync::mpsc::Sender;
@@ -50,15 +51,18 @@ impl TrayController {
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::platform::TrayAnchor;
     use std::sync::{Arc, Mutex};
     use std::thread;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, HBITMAP,
+        CreateBitmap, CreateDIBSection, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
         NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -66,17 +70,19 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-        GWLP_USERDATA, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-        WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
+        TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON, ICONINFO, MF_SEPARATOR, MF_STRING,
+        MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 41;
     const WM_TRAY_UPDATE: u32 = WM_APP + 42;
     const WM_TRAY_NOTIFY: u32 = WM_APP + 43;
     const WM_TRAY_SHUTDOWN: u32 = WM_APP + 44;
+
+    const TIMER_SINGLE_CLICK: usize = 1;
 
     const CMD_OPEN_MAIN: usize = 1001;
     const CMD_OPEN_QUICK: usize = 1002;
@@ -103,6 +109,8 @@ mod win {
         icon_dhcp: HICON,
         icon_disconnected: HICON,
         icon_error: HICON,
+        pending_anchor: Option<TrayAnchor>,
+        after_double_click: bool,
     }
 
     pub struct WinTrayHandle {
@@ -154,12 +162,13 @@ mod win {
 
                 *hwnd_bg.lock().unwrap() = Some(hwnd.0 as isize);
 
-                let taskbar_msg = RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr()));
+                let taskbar_msg =
+                    RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr()));
                 let activate_msg = RegisterWindowMessageW(PCWSTR(
                     to_wide("QuickIP_v2_Activate_Instance").as_ptr(),
                 ));
 
-                let icon_static = create_status_icon(0x20, 0x5B, 0xE7);
+                let icon_static = create_status_icon(0x00, 0x67, 0xC0);
                 let icon_dhcp = create_status_icon(0x16, 0xA3, 0x4A);
                 let icon_disconnected = create_status_icon(0xEA, 0x58, 0x0C);
                 let icon_error = create_status_icon(0xDC, 0x26, 0x26);
@@ -187,6 +196,8 @@ mod win {
                     icon_dhcp,
                     icon_disconnected,
                     icon_error,
+                    pending_anchor: None,
+                    after_double_click: false,
                 });
                 let ctx_ptr = Box::into_raw(ctx_box);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
@@ -260,6 +271,30 @@ mod win {
         }
     }
 
+    unsafe fn capture_anchor() -> Option<TrayAnchor> {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            Some(TrayAnchor {
+                cursor_x: pt.x,
+                cursor_y: pt.y,
+                work_left: mi.rcWork.left,
+                work_top: mi.rcWork.top,
+                work_right: mi.rcWork.right,
+                work_bottom: mi.rcWork.bottom,
+            })
+        } else {
+            None
+        }
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -287,17 +322,35 @@ mod win {
                 let mouse_msg = (lparam.0 & 0xFFFF) as u32;
                 match mouse_msg {
                     WM_LBUTTONUP => {
-                        let _ = ctx.tx.send(TrayEvent::ToggleQuickPanel);
-                        ctx.egui_ctx.request_repaint();
+                        if ctx.after_double_click {
+                            ctx.after_double_click = false;
+                        } else {
+                            ctx.pending_anchor = capture_anchor();
+                            let delay = GetDoubleClickTime().clamp(180, 420);
+                            let _ = SetTimer(hwnd, TIMER_SINGLE_CLICK, delay, None);
+                        }
                     }
                     WM_LBUTTONDBLCLK => {
+                        let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
+                        ctx.after_double_click = true;
+                        ctx.pending_anchor = None;
                         let _ = ctx.tx.send(TrayEvent::ShowMainWindow);
                         ctx.egui_ctx.request_repaint();
                     }
                     WM_RBUTTONUP => {
+                        let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
                         show_context_menu(hwnd);
                     }
                     _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wparam.0 == TIMER_SINGLE_CLICK {
+                    let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
+                    let anchor = ctx.pending_anchor.take();
+                    let _ = ctx.tx.send(TrayEvent::ToggleQuickPanel(anchor));
+                    ctx.egui_ctx.request_repaint();
                 }
                 LRESULT(0)
             }
@@ -305,7 +358,7 @@ mod win {
                 let cmd = wparam.0 & 0xFFFF;
                 let evt = match cmd {
                     CMD_OPEN_MAIN => Some(TrayEvent::ShowMainWindow),
-                    CMD_OPEN_QUICK => Some(TrayEvent::ToggleQuickPanel),
+                    CMD_OPEN_QUICK => Some(TrayEvent::ToggleQuickPanel(capture_anchor())),
                     CMD_REFRESH => Some(TrayEvent::RefreshAdapters),
                     CMD_SETTINGS => Some(TrayEvent::OpenSettings),
                     CMD_EXIT => Some(TrayEvent::ExitApp),
@@ -342,6 +395,7 @@ mod win {
                 LRESULT(0)
             }
             WM_TRAY_SHUTDOWN => {
+                let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
@@ -357,12 +411,37 @@ mod win {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_MAIN, PCWSTR(to_wide("打开 QuickIP 主窗口").as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_QUICK, PCWSTR(to_wide("打开快捷面板").as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, PCWSTR(to_wide("刷新网卡状态").as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, PCWSTR(to_wide("外观与偏好设置").as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_OPEN_MAIN,
+            PCWSTR(to_wide("打开 QuickIP 主窗口").as_ptr()),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_OPEN_QUICK,
+            PCWSTR(to_wide("打开快捷面板").as_ptr()),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_REFRESH,
+            PCWSTR(to_wide("刷新网卡状态").as_ptr()),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_SETTINGS,
+            PCWSTR(to_wide("设置").as_ptr()),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(to_wide("退出 QuickIP").as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_EXIT,
+            PCWSTR(to_wide("退出 QuickIP").as_ptr()),
+        );
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -377,7 +456,7 @@ mod win {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: SIZE,
-                biHeight: -SIZE, // top-down
+                biHeight: -SIZE,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -439,7 +518,11 @@ mod win {
 
     fn write_wide_buf(buf: &mut [u16], text: &str) {
         buf.fill(0);
-        for (i, ch) in text.encode_utf16().take(buf.len().saturating_sub(1)).enumerate() {
+        for (i, ch) in text
+            .encode_utf16()
+            .take(buf.len().saturating_sub(1))
+            .enumerate()
+        {
             buf[i] = ch;
         }
     }

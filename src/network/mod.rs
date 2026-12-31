@@ -67,6 +67,7 @@ pub struct AdapterInfo {
 }
 
 impl AdapterInfo {
+    #[allow(dead_code)]
     pub fn connected(&self) -> bool {
         self.status == LinkStatus::Up
     }
@@ -191,6 +192,7 @@ impl AdapterSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct ArpEntry {
     pub if_index: u32,
     pub adapter_name: String,
@@ -200,6 +202,7 @@ pub struct ArpEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct PingHop {
     pub seq: u32,
     pub success: bool,
@@ -209,6 +212,7 @@ pub struct PingHop {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct PingSummary {
     pub target: String,
     pub sent: u32,
@@ -219,6 +223,7 @@ pub struct PingSummary {
     pub hops: Vec<PingHop>,
 }
 
+#[allow(dead_code)]
 impl PingSummary {
     pub fn loss_percent(&self) -> u32 {
         if self.sent == 0 {
@@ -236,7 +241,9 @@ pub trait NetworkBackend: Send + Sync {
     fn dhcp_release(&self, adapter: &AdapterInfo) -> Result<String, String>;
     fn dhcp_renew(&self, adapter: &AdapterInfo) -> Result<String, String>;
     fn flush_dns(&self) -> Result<String, String>;
+    #[allow(dead_code)]
     fn read_arp_table(&self, adapters: &[AdapterInfo]) -> Result<Vec<ArpEntry>, String>;
+    #[allow(dead_code)]
     fn ping(&self, target: &str, count: u32, timeout_ms: u32) -> Result<PingSummary, String>;
 }
 

@@ -1,8 +1,9 @@
-name: Build QuickIP v2.0 (Windows x64)
+name: Build & Release QuickIP (Windows x64)
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
 
 permissions:
@@ -29,15 +30,46 @@ jobs:
       - name: Build single-file Release EXE
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Prepare QuickIP.exe
+      - name: Prepare QuickIP.exe & SHA256
         shell: pwsh
         run: |
           Copy-Item "target\x86_64-pc-windows-msvc\release\QuickIP.exe" ".\QuickIP.exe"
-          Get-Item ".\QuickIP.exe" | Select-Object Name, Length
+          $hash = (Get-FileHash ".\QuickIP.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  QuickIP.exe" | Set-Content -Encoding ASCII ".\QuickIP.exe.sha256"
+          Get-Item ".\QuickIP.exe", ".\QuickIP.exe.sha256" | Select-Object Name, Length
+          Get-Content ".\QuickIP.exe.sha256"
 
       - name: Upload QuickIP.exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: QuickIP-v2.0-win64
-          path: QuickIP.exe
+          path: |
+            QuickIP.exe
+            QuickIP.exe.sha256
           if-no-files-found: error
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $sha = (Get-Content ".\QuickIP.exe.sha256").Trim()
+          $sizeMB = [math]::Round((Get-Item ".\QuickIP.exe").Length / 1MB, 2)
+          $notes = @"
+          ## QuickIP $tag (Windows x64 Rust 原生单文件版)
+
+          - 单文件免安装、零运行时依赖（体积约 ${sizeMB} MB，已嵌入应用图标与 UAC 管理员清单）
+          - 标准 Windows 11 WinUI 3 双栏界面，自动跟随浅色/深色与系统强调色
+          - 支持同网卡多静态 IPv4、独立修改 DNS、命名方案管理、修改前自动备份与失败自动回滚
+          - 原生系统托盘动态状态图标、悬浮快捷面板（追加/替换临时 IP）、网线插拔实时刷新
+
+          ### SHA256 校验
+          ``````
+          $sha
+          ``````
+          "@
+          gh release create $tag .\QuickIP.exe .\QuickIP.exe.sha256 `
+            --title "QuickIP $tag (Windows x64)" `
+            --notes $notes

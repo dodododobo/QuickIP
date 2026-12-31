@@ -2,11 +2,13 @@
 
 use crate::model::{ipv4, Address, NetConfig};
 use crate::network::{AdapterInfo, AdapterSnapshot};
+use crate::platform::TrayAnchor;
 use crate::ui::theme::{paint_brand_icon, winui_seg_btn, WinUiPalette};
 use egui::{
-    vec2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, ViewportBuilder,
+    pos2, vec2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, ViewportBuilder,
     ViewportId,
 };
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TempIpMode {
@@ -17,6 +19,9 @@ pub enum TempIpMode {
 #[derive(Debug, Clone)]
 pub struct QuickPanelState {
     pub open: bool,
+    pub anchor: Option<TrayAnchor>,
+    pub opened_at: Option<Instant>,
+    pub had_focus: bool,
     pub show_temp_form: bool,
     pub temp_mode: TempIpMode,
     pub temp_ip: String,
@@ -28,6 +33,9 @@ impl Default for QuickPanelState {
     fn default() -> Self {
         Self {
             open: false,
+            anchor: None,
+            opened_at: None,
+            had_focus: false,
             show_temp_form: false,
             temp_mode: TempIpMode::Append,
             temp_ip: String::new(),
@@ -68,17 +76,54 @@ pub fn show_quick_panel_viewport(
         return None;
     }
 
+    const FLYOUT_W: f32 = 364.0;
+    const FLYOUT_H: f32 = 488.0;
+
     let mut action: Option<QuickPanelAction> = None;
     let id = ViewportId::from_hash_of("quickip_winui3_flyout");
-    let builder = ViewportBuilder::default()
+    let mut builder = ViewportBuilder::default()
         .with_title("QuickIP 快捷面板")
-        .with_inner_size([364.0, 488.0])
+        .with_inner_size([FLYOUT_W, FLYOUT_H])
         .with_resizable(false)
         .with_always_on_top()
+        .with_taskbar(false)
         .with_decorations(false);
 
+    if let Some(a) = state.anchor {
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let work_l = a.work_left as f32 / ppp;
+        let work_t = a.work_top as f32 / ppp;
+        let work_r = a.work_right as f32 / ppp;
+        let work_b = a.work_bottom as f32 / ppp;
+        let cx = a.cursor_x as f32 / ppp;
+        let cy = a.cursor_y as f32 / ppp;
+        let margin = 10.0;
+
+        let x = (cx - FLYOUT_W * 0.5)
+            .clamp(work_l + margin, (work_r - FLYOUT_W - margin).max(work_l + margin));
+        let mid_y = (work_t + work_b) * 0.5;
+        let preferred_y = if cy < mid_y {
+            cy + 8.0
+        } else {
+            (cy - FLYOUT_H - 8.0).min(work_b - FLYOUT_H - margin)
+        };
+        let y = preferred_y
+            .clamp(work_t + margin, (work_b - FLYOUT_H - margin).max(work_t + margin));
+        builder = builder.with_position(pos2(x, y));
+    }
+
     ctx.show_viewport_immediate(id, builder, |ctx, _class| {
-        if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused {
+            state.had_focus = true;
+        }
+        let grace_over = state
+            .opened_at
+            .map(|t| t.elapsed() > Duration::from_millis(450))
+            .unwrap_or(true);
+        if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
+            || (!busy && grace_over && state.had_focus && !focused)
+        {
             action = Some(QuickPanelAction::Close);
             return;
         }

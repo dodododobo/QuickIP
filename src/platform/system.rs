@@ -1,4 +1,8 @@
-//! Windows system integration: single-instance mutex, system theme query, and logon scheduled task.
+//! Windows system integration: single-instance mutex, theme/accent query, OEM console decoding,
+//! real-time IP interface change watcher, and logon scheduled task.
+
+use crate::platform::TrayEvent;
+use std::sync::mpsc::Sender;
 
 pub struct SingleInstanceGuard {
     #[cfg(windows)]
@@ -21,9 +25,7 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     #[cfg(windows)]
     {
         use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{
-            GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM,
-        };
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM};
         use windows::Win32::System::Threading::CreateMutexW;
         use windows::Win32::UI::WindowsAndMessaging::{
             PostMessageW, RegisterWindowMessageW, HWND_BROADCAST,
@@ -56,6 +58,42 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     {
         Some(SingleInstanceGuard {})
     }
+}
+
+/// Decodes Windows console stdout/stderr bytes using the active system OEM code page
+/// (e.g. CP936/GBK on Simplified Chinese Windows, or UTF-8 when enabled), preventing garbled text.
+#[allow(dead_code)]
+pub fn decode_oem_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{
+            MultiByteToWideChar, CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
+        };
+        unsafe {
+            let needed = MultiByteToWideChar(
+                CP_OEMCP,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                bytes,
+                None,
+            );
+            if needed > 0 {
+                let mut wide = vec![0u16; needed as usize];
+                let written = MultiByteToWideChar(
+                    CP_OEMCP,
+                    MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                    bytes,
+                    Some(&mut wide),
+                );
+                if written > 0 {
+                    return String::from_utf16_lossy(&wide[..written as usize]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 pub fn is_system_dark_mode() -> bool {
@@ -170,6 +208,152 @@ pub fn system_accent_rgb() -> Option<(u8, u8, u8)> {
     }
 }
 
+/// Real-time Windows network interface & IP address change watcher (cable plug/unplug, Wi-Fi switch).
+pub struct NetworkChangeWatcher {
+    #[cfg(windows)]
+    _inner: win_watch::WatcherHandle,
+}
+
+impl NetworkChangeWatcher {
+    pub fn start(event_tx: Sender<TrayEvent>, ctx: egui::Context) -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                _inner: win_watch::WatcherHandle::start(event_tx, ctx),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (event_tx, ctx);
+            Self {}
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_watch {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        CancelMibChangeNotify2, NotifyIpInterfaceChange, NotifyUnicastIpAddressChange,
+        MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    };
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    struct CallbackState {
+        dirty: Arc<AtomicBool>,
+    }
+
+    pub struct WatcherHandle {
+        iface_handle: HANDLE,
+        addr_handle: HANDLE,
+        stop: Arc<AtomicBool>,
+        cb_state_ptr: *mut CallbackState,
+    }
+
+    unsafe impl Send for WatcherHandle {}
+
+    impl WatcherHandle {
+        pub fn start(tx: Sender<TrayEvent>, ctx: egui::Context) -> Self {
+            let dirty = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let cb_box = Box::new(CallbackState {
+                dirty: Arc::clone(&dirty),
+            });
+            let cb_state_ptr = Box::into_raw(cb_box);
+
+            let mut iface_handle = HANDLE::default();
+            let mut addr_handle = HANDLE::default();
+
+            unsafe {
+                let _ = NotifyIpInterfaceChange(
+                    AF_UNSPEC,
+                    Some(on_iface_change),
+                    Some(cb_state_ptr as *const c_void),
+                    false,
+                    &mut iface_handle,
+                );
+                let _ = NotifyUnicastIpAddressChange(
+                    AF_UNSPEC,
+                    Some(on_addr_change),
+                    Some(cb_state_ptr as *const c_void),
+                    false,
+                    &mut addr_handle,
+                );
+            }
+
+            // Debounce thread: coalesce bursts of Windows IP notifications within 450ms
+            let dirty_bg = Arc::clone(&dirty);
+            let stop_bg = Arc::clone(&stop);
+            thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if dirty_bg.swap(false, Ordering::AcqRel) {
+                        thread::sleep(Duration::from_millis(450));
+                        dirty_bg.store(false, Ordering::Release);
+                        let _ = tx.send(TrayEvent::RefreshAdapters);
+                        ctx.request_repaint();
+                    } else {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            });
+
+            Self {
+                iface_handle,
+                addr_handle,
+                stop,
+                cb_state_ptr,
+            }
+        }
+    }
+
+    impl Drop for WatcherHandle {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            unsafe {
+                if !self.iface_handle.is_invalid() {
+                    let _ = CancelMibChangeNotify2(self.iface_handle);
+                }
+                if !self.addr_handle.is_invalid() {
+                    let _ = CancelMibChangeNotify2(self.addr_handle);
+                }
+                if !self.cb_state_ptr.is_null() {
+                    let _ = Box::from_raw(self.cb_state_ptr);
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn on_iface_change(
+        callercontext: *const c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        _notificationtype: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !callercontext.is_null() {
+            let st = &*(callercontext as *const CallbackState);
+            st.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    unsafe extern "system" fn on_addr_change(
+        callercontext: *const c_void,
+        _row: *const MIB_UNICASTIPADDRESS_ROW,
+        _notificationtype: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !callercontext.is_null() {
+            let st = &*(callercontext as *const CallbackState);
+            st.dirty.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[allow(dead_code)]
 const TASK_NAME: &str = "QuickIP-AutoStart";
 
 pub fn is_startup_task_enabled() -> Result<bool, String> {
@@ -222,7 +406,7 @@ pub fn set_startup_task(enabled: bool) -> Result<(), String> {
             .output()
             .map_err(|e| format!("创建开机自启计划任务失败：{e}"))?;
         if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let err = decode_oem_bytes(&output.stderr).trim().to_string();
             return Err(format!("创建开机自启计划任务失败：{err}"));
         }
         Ok(())

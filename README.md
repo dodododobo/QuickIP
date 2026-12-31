@@ -1,52 +1,42 @@
 # QuickIP v2.0 · Rust 原生版
 
-QuickIP 是一款面向 Windows 11 的纯原生 Rust 网络配置与现场诊断工具，单文件免安装、零 WebView 依赖。现场调试 PLC、工业相机、交换机和服务器时，可实时检视网卡全量状态、同网卡配置多静态 IPv4、一键切换命名方案、从系统托盘快速操作，并内置快速 Ping 与 ARP 邻居表排查连通性。
+QuickIP 是一款面向 Windows 11 的纯原生 Rust 网络配置工具，单文件免安装、零外部运行时依赖。现场调试 PLC、工业相机、交换机或服务器时，可以给同一张网卡配置多个静态 IPv4 地址、按设备或产线保存命名方案，并通过系统托盘快捷面板秒级切换。
 
-## 技术栈
+## 技术栈与特性
 
-- **GUI 框架**：`egui` / `eframe`（原生 GPU 渲染、支持 Per-Pixel 透明视口、自动加载 Windows 系统微软雅黑 / Segoe UI / Consolas 字体）。
-- **Windows 原生集成**（`windows` crate 直接调用 Win32 API）：
-  - **DWM 材质引擎**：`DwmSetWindowAttribute`（Windows 11 原生 Mica / Mica Alt / Acrylic / 深色标题栏 / 圆角）+ `SetWindowCompositionAttribute`（高通透毛玻璃实时模糊与 Alpha 染色调节）+ 自绘液态玻璃高光边框与磨砂卡片层。
-  - **网络底层**：Win32 IP Helper API（`GetAdaptersAddresses`、`GetIpNetTable`、`IcmpSendEcho`）高速读取全量网卡、ARP 邻居表与 ICMP 连通性，结合注册表与 `netsh` 完成静态多 IP、网关、DNS 写入、回读校验（含 DAD 冲突检测）与失败自动回滚。
-  - **系统集成**：原生 `Shell_NotifyIconW` 动态状态托盘图标、单实例互斥锁（`CreateMutexW`）、UAC 管理员清单（`app.manifest`）、计划任务开机自启（`QuickIP-AutoStart`）。
+- **原生 Rust + GPU 渲染 (`egui` / `eframe`)**：冷启动快、内存占用低，零 WebView / .NET 运行时依赖，单文件体积约 3.5 MB。
+- **标准 Windows 11 WinUI 3 双栏界面**：
+  - 保留原生系统标题栏，自动跟随 Windows 浅色 / 深色模式与系统强调色（`HKCU\...\DWM\AccentColor`）。
+  - 统一加载 Windows 11 `Microsoft YaHei UI`（`msyh.ttc` index 1）作为中文/界面主字体、`Cascadia Mono` / `Consolas` 作为 IP/MAC 等宽字体。
+- **原生 Win32 网络与系统集成**（`windows` crate）：
+  - **网卡全量感知**：`GetAdaptersAddresses` + `GetIfTable2` 读取活动与已禁用网卡（禁用网卡后依然保留在列表中，可一键重新启用），`NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange` 监听网线插拔并实时刷新。
+  - **可靠写入与回滚**：结合注册表与 `netsh` 完成同网卡多静态 IPv4（支持掩码与 `/24` 前缀校验）、默认网关、DNS 写入；修改前自动备份 + 16 次回读校验（含 Windows DAD IP 冲突检测）+ 失败自动回滚 + 一键恢复上次。
+  - **中文控制台正确解码**：通过 `MultiByteToWideChar(CP_OEMCP)` 解码 `netsh` / `ipconfig` / `schtasks` 输出，避免简体中文 Windows 下报错乱码。
+  - **系统托盘与快捷面板**：原生 `Shell_NotifyIconW` 动态状态图标（蓝=静态 IP / 绿=DHCP / 橙=未连接 / 红=异常），单击在托盘上方弹出快捷浮窗（失焦自动收起，支持切网卡、一键切方案、追加/替换临时 IP、恢复上次），双击打开主窗口；退出时若正在写入或回滚会自动等待完成再安全退出。
+  - **完整兼容 v1.1 数据**：自动读取 `%LOCALAPPDATA%\QuickIP`（及旧版 `FieldIP` 迁移）中的 `profiles.json`、`settings.json` 与 `previous-<GUID>.json`。
 
-## 外观与五种窗口材质
+## 快捷网卡控制
 
-支持 **跟随系统 / 浅色 / 深色** 主题，并内置五种可实时切换的窗口材质：
+主界面左侧「当前网卡详情」与顶部栏提供常用现场操作：
+- **一键复制摘要**：复制当前网卡名称、速率、MAC、IPv4/IPv6、网关与 DNS 摘要。
+- **刷 DNS**：执行 `ipconfig /flushdns`。
+- **释放 / 续约**：执行当前网卡的 DHCP `release` / `renew`。
+- **启用 / 禁用**：一键启停当前目标网卡（支持包含空格的网卡名称）。
 
-1. **纯色（Solid）**：高对比度不透明背景。
-2. **云母（Mica）**：Windows 11 原生云母材质。
-3. **云母增强（Mica Alt）**：更深邃层次的增强云母材质。
-4. **亚克力（Acrylic）**：Windows 原生亚克力模糊透视效果。
-5. **液态玻璃（Liquid Glass）**：高通透实时毛玻璃 + 滑块实时调节 **窗口透明度 / 毛玻璃染色强度 / 液态玻璃高光边框 / 卡片磨砂质感**。
+## 下载与构建
 
-## 核心功能
+### 直接下载
+- 正式版本：前往本仓库 **Releases** 页面直接下载 `QuickIP.exe` 与 `QuickIP.exe.sha256`。
+- 最新构建：在 **Actions** 页面的构建产物（Artifacts）中下载 `QuickIP-v2.0-win64`。
 
-### 1. 网卡信息与当前网络配置检视面板
-- 实时展示连接状态、网卡类型（以太网 / Wi-Fi / USB / 虚拟网卡）、MAC 地址、链路速率（如 `1 Gbps`）、MTU、接口索引 / GUID、DHCP 开关与租约 / DHCP 服务器。
-- 完整呈现当前生效的所有 IPv4（含掩码 / CIDR）、IPv6、默认网关、DNS 服务器，支持**一键复制任意项**或**复制整份配置摘要**。
-- 快捷网卡控制：**启用/禁用网卡**、**释放/续约 DHCP**、**刷新 DNS 缓存**。
-
-### 2. IPv4 与方案管理（兼容 QuickIP v1.1 数据）
-- 同网卡多静态 IPv4（自动支持 `255.255.255.0` 与 `/24` 前缀校验，自动校验主机/网络/广播地址、重复 IP 与网关同网段合法性）。
-- 独立修改 DNS（「仅应用 DNS」）与内置「自动获取 (DHCP)」方案。
-- 命名方案增删改、**搜索过滤**、**JSON 导入/导出**。
-- 修改前自动备份（`previous-<GUID>.json`）+ 回读校验（含 IP 冲突检测）+ 失败自动回滚 + **一键恢复上次**。
-- 系统托盘常驻（蓝=静态 IP / 绿=DHCP / 橙=未连接 / 红=异常）+ 独立悬浮**快捷面板**（切网卡、一键切方案、追加/替换临时 IP、恢复上次）。
-
-### 3. 轻量现场诊断
-- **快速 Ping 测试**：一键测网关 / DNS / `223.5.5.5` / 自定义设备 IP，异步展示逐跳 RTT、TTL 与丢包统计。
-- **ARP 邻居表**：实时读取当前网卡或全局 ARP 缓存，支持搜索过滤、一键复制 IP/MAC、一键发起 Ping。
-
-## 构建与测试
-
-在 Windows 11 x64 上安装 Rust 工具链（MSVC 或 GNU）后，在项目根目录执行：
+### 本地从源码构建（Windows 11 x64）
+安装 Rust 工具链（MSVC）后，在仓库根目录执行：
 
 ```powershell
 .\build.ps1
 ```
 
-生成的单文件可执行程序为 `.\QuickIP.exe`（已通过 `build.rs` 嵌入 `QuickIP.ico` 与 UAC 管理员清单 `app.manifest`）。
+构建完成后会在当前目录生成已嵌入应用图标和 UAC 管理员权限清单的 `QuickIP.exe`。
 
 运行单元测试：
 
@@ -56,13 +46,16 @@ QuickIP 是一款面向 Windows 11 的纯原生 Rust 网络配置与现场诊断
 cargo test
 ```
 
+### 自动发布新版本
+推送带 `v` 前缀的标签（例如 `git tag v2.0.0 && git push origin v2.0.0`），GitHub Actions 会自动运行测试、编译 Release 单文件 `QuickIP.exe` 并发布到 GitHub Releases。
+
 ## 源码导航
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/main.rs` | 程序入口、单实例互斥锁、`--tray` 参数与透明视口启动 |
-| `src/model/` | IPv4/掩码校验、`NetConfig`/`Backup` 模型、v1.1 兼容存储与导入导出、外观偏好 |
-| `src/network/` | Win32 IP Helper / Registry / `netsh` / ICMP / ARP 后端、回读校验与自动回滚引擎、Mock 测试后端 |
-| `src/platform/` | Win32 DWM 材质与液态玻璃引擎、`Shell_NotifyIconW` 动态托盘、系统主题与计划任务自启 |
-| `src/ui/` | 玻璃质感主题与字体加载、网卡检视面板、方案编辑器、现场诊断面板、设置面板、托盘快捷面板 |
+| `src/main.rs` | 程序入口、单实例互斥锁、`--tray` 静默启动与窗口图标配置 |
+| `src/model/` | IPv4 / 掩码校验、`NetConfig` / `Backup` 模型、v1.1 兼容存储、主题偏好 |
+| `src/network/` | Win32 IP Helper (`GetAdaptersAddresses` / `GetIfTable2` / `GetIpNetTable` / `IcmpSendEcho`)、`netsh` 写入、回读校验与自动回滚引擎、Mock 测试后端 |
+| `src/platform/` | Win32 标题栏深浅同步、原生 `Shell_NotifyIconW` 托盘与单双击防抖、`NotifyIpInterfaceChange` 实时监听、OEM 控制台解码与计划任务自启 |
+| `src/ui/` | WinUI 3 双栏主窗口、标准 Fluent 主题与字体配置、系统托盘快捷浮窗（Flyout） |
 | `build.rs` · `app.manifest` · `QuickIP.ico` | Windows 资源与 UAC 管理员清单嵌入 |

@@ -6,7 +6,9 @@ use crate::network::{
     apply_config, create_default_backend, AdapterInfo, AdapterSnapshot, LinkStatus, NetworkBackend,
 };
 use crate::platform::dwm::apply_winui_mica;
-use crate::platform::system::{is_startup_task_enabled, is_system_dark_mode, set_startup_task};
+use crate::platform::system::{
+    is_startup_task_enabled, is_system_dark_mode, set_startup_task, NetworkChangeWatcher,
+};
 use crate::platform::tray::TrayController;
 use crate::platform::{TrayEvent, TrayStatus};
 use crate::ui::quick_panel::{
@@ -51,6 +53,7 @@ pub struct QuickIpApp {
     storage: Storage,
     backend: Arc<dyn NetworkBackend>,
     tray: TrayController,
+    _net_watcher: NetworkChangeWatcher,
     tray_rx: Receiver<TrayEvent>,
     worker_tx: Sender<WorkerMessage>,
     worker_rx: Receiver<WorkerMessage>,
@@ -76,6 +79,7 @@ pub struct QuickIpApp {
     quick_panel: QuickPanelState,
 
     busy: bool,
+    exit_pending: bool,
     startup_enabled: bool,
     startup_error: Option<String>,
 
@@ -103,6 +107,7 @@ impl QuickIpApp {
             .unwrap_or_default();
 
         let (tray_tx, tray_rx) = mpsc::channel();
+        let _net_watcher = NetworkChangeWatcher::start(tray_tx.clone(), cc.egui_ctx.clone());
         let tray = TrayController::start(tray_tx, cc.egui_ctx.clone());
         let (worker_tx, worker_rx) = mpsc::channel();
         let backend: Arc<dyn NetworkBackend> = Arc::from(create_default_backend());
@@ -122,6 +127,7 @@ impl QuickIpApp {
             storage,
             backend,
             tray,
+            _net_watcher,
             tray_rx,
             worker_tx,
             worker_rx,
@@ -147,6 +153,7 @@ impl QuickIpApp {
             pending_confirm: None,
             quick_panel: QuickPanelState::default(),
             busy: false,
+            exit_pending: false,
             startup_enabled,
             startup_error,
             last_dark: None,
@@ -473,6 +480,12 @@ impl QuickIpApp {
                             self.trigger_refresh(ctx);
                         }
                     }
+                    if self.exit_pending {
+                        self.allow_exit = true;
+                        self.tray.shutdown();
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        return;
+                    }
                 }
                 WorkerMessage::ControlDone { result } => {
                     self.busy = false;
@@ -483,15 +496,25 @@ impl QuickIpApp {
                         }
                         Err(e) => self.set_status(e, true),
                     }
+                    if self.exit_pending {
+                        self.allow_exit = true;
+                        self.tray.shutdown();
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        return;
+                    }
                 }
             }
         }
 
         while let Ok(evt) = self.tray_rx.try_recv() {
             match evt {
-                TrayEvent::ToggleQuickPanel => {
+                TrayEvent::ToggleQuickPanel(anchor) => {
                     self.quick_panel.open = !self.quick_panel.open;
                     if self.quick_panel.open {
+                        self.quick_panel.anchor = anchor;
+                        self.quick_panel.opened_at = Some(Instant::now());
+                        self.quick_panel.had_focus = false;
+                        self.quick_panel.show_temp_form = false;
                         self.trigger_refresh(ctx);
                     }
                 }
@@ -508,12 +531,19 @@ impl QuickIpApp {
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 TrayEvent::RefreshAdapters => {
-                    self.trigger_refresh(ctx);
+                    if !self.busy {
+                        self.trigger_refresh(ctx);
+                    }
                 }
                 TrayEvent::ExitApp => {
-                    self.allow_exit = true;
-                    self.tray.shutdown();
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    if self.busy {
+                        self.exit_pending = true;
+                        self.set_status("正在等待当前网络操作完成，随后自动退出…", false);
+                    } else {
+                        self.allow_exit = true;
+                        self.tray.shutdown();
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                 }
             }
         }
@@ -591,8 +621,15 @@ impl eframe::App for QuickIpApp {
                             .as_ref()
                             .map(AdapterInfo::format_speed)
                             .unwrap_or_else(|| "—".into());
+                        let is_disabled = snap
+                            .adapter
+                            .as_ref()
+                            .map(|a| a.status == LinkStatus::Disabled)
+                            .unwrap_or(false);
                         let (bg, fg, label) = if snap.duplicate {
                             (palette.danger_bg, palette.danger, "● IP 冲突".to_string())
+                        } else if is_disabled {
+                            (palette.danger_bg, palette.danger, "● 已禁用".to_string())
                         } else if snap.connected {
                             (
                                 palette.success_bg,

@@ -5,22 +5,25 @@ use crate::network::{
     AdapterInfo, AdapterSnapshot, AdapterType, ArpEntry, LinkStatus, NetworkBackend, PingHop,
     PingSummary,
 };
+use crate::platform::system::decode_oem_bytes;
 use chrono::{DateTime, Local};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GetIpNetTable, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
-    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX, ICMP_ECHO_REPLY,
-    IP_ADAPTER_ADDRESSES_LH, MIB_IPNETTABLE, MIB_IPNET_TYPE_DYNAMIC, MIB_IPNET_TYPE_INVALID,
-    MIB_IPNET_TYPE_OTHER, MIB_IPNET_TYPE_STATIC,
+    FreeMibTable, GetAdaptersAddresses, GetIfTable2, GetIpNetTable, IcmpCloseHandle,
+    IcmpCreateFile, IcmpSendEcho, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
+    ICMP_ECHO_REPLY, IP_ADAPTER_ADDRESSES_LH, MIB_IF_TABLE2, MIB_IPNETTABLE,
+    MIB_IPNET_TYPE_DYNAMIC, MIB_IPNET_TYPE_INVALID, MIB_IPNET_TYPE_OTHER, MIB_IPNET_TYPE_STATIC,
 };
 use windows::Win32::NetworkManagement::Ndis::{
     IfOperStatusDormant, IfOperStatusDown, IfOperStatusNotPresent, IfOperStatusUp,
+    NET_IF_ADMIN_STATUS_DOWN,
 };
 use windows::Win32::Networking::WinSock::{
     IpDadStateDuplicate, IpDadStateInvalid, IpDadStateTentative, IpPrefixOriginManual, AF_INET,
@@ -85,9 +88,26 @@ impl NetworkBackend for WindowsNetworkBackend {
             });
         })?;
 
+        // Merge administratively disabled adapters that GetAdaptersAddresses omits
+        let seen_guids: HashSet<String> = adapters
+            .iter()
+            .map(|a| a.guid.to_ascii_uppercase())
+            .collect();
+        for disabled in list_disabled_adapters_via_if_table2() {
+            if !seen_guids.contains(&disabled.guid.to_ascii_uppercase()) {
+                adapters.push(disabled);
+            }
+        }
+
         adapters.sort_by(|a, b| {
-            b.connected()
-                .cmp(&a.connected())
+            let rank = |s: LinkStatus| match s {
+                LinkStatus::Up => 0u8,
+                LinkStatus::Down | LinkStatus::Dormant => 1u8,
+                LinkStatus::Disabled => 2u8,
+                LinkStatus::Unknown => 3u8,
+            };
+            rank(a.status)
+                .cmp(&rank(b.status))
                 .then_with(|| a.if_index.cmp(&b.if_index))
         });
         Ok(adapters)
@@ -208,13 +228,40 @@ impl NetworkBackend for WindowsNetworkBackend {
             found = Some(snap);
         })?;
 
-        let snap = found.ok_or_else(|| "网卡已移除或编号已变化，请刷新网卡列表。".to_string())?;
-        if let Some(info) = &snap.adapter {
-            if info.if_index != adapter.if_index {
-                return Err("网卡已移除或编号已变化，请刷新网卡列表。".to_string());
+        if let Some(snap) = found {
+            if let Some(info) = &snap.adapter {
+                if info.if_index != adapter.if_index && adapter.status != LinkStatus::Disabled {
+                    return Err("网卡已移除或编号已变化，请刷新网卡列表。".to_string());
+                }
             }
+            return Ok(snap);
         }
-        Ok(snap)
+
+        // Fallback for administratively disabled adapters: read from GetIfTable2 + Registry
+        if let Some(disabled_info) = list_disabled_adapters_via_if_table2()
+            .into_iter()
+            .find(|a| a.guid.eq_ignore_ascii_case(&adapter.guid))
+        {
+            let mut snap = AdapterSnapshot {
+                adapter: Some(disabled_info.clone()),
+                settings: NetConfig::default(),
+                warning: String::new(),
+                live_ipv4: Vec::new(),
+                live_ipv6: Vec::new(),
+                live_gateways: Vec::new(),
+                live_dns: Vec::new(),
+                connected: false,
+                duplicate: false,
+                pending_address: false,
+            };
+            if let Ok((reg_cfg, reg_warn)) = read_registry_config(&disabled_info.guid, true) {
+                snap.settings = reg_cfg;
+                snap.warning = reg_warn;
+            }
+            return Ok(snap);
+        }
+
+        Err("网卡已移除或编号已变化，请刷新网卡列表。".to_string())
     }
 
     fn run_netsh(&self, adapter: &AdapterInfo, operation: &str, args: &str) -> Result<(), String> {
@@ -243,14 +290,11 @@ impl NetworkBackend for WindowsNetworkBackend {
 
     fn set_adapter_enabled(&self, adapter: &AdapterInfo, enabled: bool) -> Result<(), String> {
         let state = if enabled { "enable" } else { "disable" };
+        let safe_name = adapter.name.replace('"', "");
         let output = Command::new("netsh.exe")
-            .args([
-                "interface",
-                "set",
-                "interface",
-                &format!("name={}", adapter.name),
-                &format!("admin={state}"),
-            ])
+            .raw_arg(format!(
+                "interface set interface name=\"{safe_name}\" admin={state}"
+            ))
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("切换网卡状态失败：{e}"))?;
@@ -744,5 +788,87 @@ fn run_ipconfig(args: &[&str]) -> Result<String, String> {
 }
 
 fn decode_console_bytes(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    decode_oem_bytes(bytes)
+}
+
+fn format_guid(g: &GUID) -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    )
+}
+
+fn wide_slice_to_string(slice: &[u16]) -> String {
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    OsString::from_wide(&slice[..end])
+        .to_string_lossy()
+        .trim()
+        .to_string()
+}
+
+fn list_disabled_adapters_via_if_table2() -> Vec<AdapterInfo> {
+    let mut result = Vec::new();
+    let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    let status = unsafe { GetIfTable2(&mut table_ptr) };
+    if status.is_err() || table_ptr.is_null() {
+        return result;
+    }
+
+    unsafe {
+        let count = (*table_ptr).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count);
+        for row in rows {
+            if row.AdminStatus != NET_IF_ADMIN_STATUS_DOWN {
+                continue;
+            }
+            if row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.Type == IF_TYPE_TUNNEL {
+                continue;
+            }
+            // Bit 0 = HardwareInterface, Bit 1 = FilterInterface
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            let is_hardware = (flags & 0x01) != 0;
+            let is_filter = (flags & 0x02) != 0;
+            if is_filter || (!is_hardware && row.Type != IF_TYPE_ETHERNET_CSMACD && row.Type != IF_TYPE_IEEE80211) {
+                continue;
+            }
+            let name = wide_slice_to_string(&row.Alias);
+            if name.is_empty() {
+                continue;
+            }
+            let description = wide_slice_to_string(&row.Description);
+            let guid = format_guid(&row.InterfaceGuid);
+            let mac_address = format_mac(&row.PhysicalAddress, row.PhysicalAddressLength as usize);
+            let dhcp_enabled = read_registry_config(&guid, true)
+                .map(|(c, _)| c.dhcp)
+                .unwrap_or(true);
+
+            result.push(AdapterInfo {
+                guid,
+                name: name.clone(),
+                description: description.clone(),
+                if_index: row.InterfaceIndex,
+                adapter_type: classify_adapter(row.Type, &description, &name),
+                status: LinkStatus::Disabled,
+                mac_address,
+                link_speed_bps: 0,
+                mtu: row.Mtu,
+                dhcp_enabled,
+                dhcp_server: String::new(),
+                lease_obtained: None,
+                lease_expires: None,
+            });
+        }
+        FreeMibTable(table_ptr as *const _);
+    }
+    result
 }
