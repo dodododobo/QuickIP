@@ -1,7 +1,10 @@
+//! Clean Argus-style Floating Tray Quick Panel Viewport (emoji-free, vector icons).
+
 use crate::model::{ipv4, Address, NetConfig};
 use crate::network::{AdapterInfo, AdapterSnapshot};
+use crate::ui::icons::{icon_button, paint_icon, Icon};
 use crate::ui::theme::{glass_card, status_pill, Palette};
-use egui::{RichText, ViewportBuilder, ViewportId};
+use egui::{vec2, Color32, RichText, Sense, ViewportBuilder, ViewportId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TempIpMode {
@@ -80,34 +83,41 @@ pub fn show_quick_panel_viewport(
         }
 
         let frame = egui::Frame::new()
-            .fill(palette.window_bg)
+            .fill(palette.panel_bg)
             .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
-            .corner_radius(egui::CornerRadius::same(12))
+            .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(12));
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             // Header
             ui.horizontal(|ui| {
+                let (lr, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                paint_icon(ui.painter(), Icon::QuickBolt, lr, palette.accent);
                 ui.label(
-                    RichText::new("⚡ QuickIP 快捷面板")
-                        .size(15.0)
+                    RichText::new("QuickIP 快捷面板")
+                        .size(13.5)
                         .strong()
                         .color(palette.text_primary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("✕").clicked() {
+                    if icon_button(ui, Icon::Close, 24.0, palette.text_secondary, palette.danger_bg, "关闭").clicked() {
                         action = Some(QuickPanelAction::Close);
                     }
                     if ui.small_button("主窗口").clicked() {
                         action = Some(QuickPanelAction::ShowMainWindow);
                     }
-                    if ui.small_button("⚙").on_hover_text("设置").clicked() {
+                    if ui.small_button("设置").clicked() {
                         action = Some(QuickPanelAction::OpenSettings);
                     }
-                    if ui
-                        .small_button(if palette.dark { "☀" } else { "🌙" })
-                        .on_hover_text("切换明暗主题")
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        if palette.dark { Icon::Sun } else { Icon::Moon },
+                        24.0,
+                        palette.text_secondary,
+                        palette.card_hover,
+                        "切换明暗主题",
+                    )
+                    .clicked()
                     {
                         action = Some(QuickPanelAction::CycleTheme);
                     }
@@ -175,7 +185,7 @@ pub fn show_quick_panel_viewport(
             // Temporary IP Drawer
             if state.show_temp_form {
                 glass_card(ui, palette, |ui| {
-                    ui.label(RichText::new("临时 IPv4 地址").strong());
+                    ui.label(RichText::new("临时 IPv4 地址").size(12.5).strong());
                     ui.add_space(4.0);
                     let is_dhcp = snapshot.map(|s| s.settings.dhcp).unwrap_or(true);
                     if is_dhcp {
@@ -206,12 +216,16 @@ pub fn show_quick_panel_viewport(
                         );
                     });
                     if let Some(err) = &state.temp_error {
-                        ui.label(RichText::new(err).size(11.5).color(palette.danger));
+                        ui.label(RichText::new(err).size(11.0).color(palette.danger));
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!busy, egui::Button::new("立即写入"))
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(RichText::new("立即写入").color(Color32::WHITE))
+                                    .fill(palette.accent),
+                            )
                             .clicked()
                         {
                             match (
@@ -244,17 +258,23 @@ pub fn show_quick_panel_viewport(
             }
 
             // One-click Profiles List
-            ui.label(RichText::new("一键切换方案").size(12.5).color(palette.text_muted));
+            ui.label(RichText::new("一键切换方案").size(11.5).color(palette.text_muted));
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
-                .max_height(if state.show_temp_form { 120.0 } else { 220.0 })
+                .max_height(if state.show_temp_form { 120.0 } else { 225.0 })
                 .show(ui, |ui| {
                     let dhcp = NetConfig::builtin_dhcp();
                     let dhcp_active = snapshot
                         .map(|s| dhcp.matches_full(&s.settings))
                         .unwrap_or(false);
-                    if quick_profile_button(ui, palette, "自动获取 (DHCP)", "IPv4 / DNS 自动", dhcp_active, busy)
-                    {
+                    if quick_profile_button(
+                        ui,
+                        palette,
+                        "自动获取 (DHCP)",
+                        "IPv4 / DNS 自动",
+                        dhcp_active,
+                        busy,
+                    ) {
                         action = Some(QuickPanelAction::ApplyProfile(dhcp));
                     }
                     ui.add_space(4.0);
@@ -282,16 +302,15 @@ pub fn show_quick_panel_viewport(
             ui.separator();
             ui.add_space(6.0);
 
-            // Footer actions
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!busy && snapshot.is_some(), egui::Button::new("＋ 临时 IP"))
+                    .add_enabled(!busy && snapshot.is_some(), egui::Button::new("+ 临时 IP"))
                     .clicked()
                 {
                     state.show_temp_form = !state.show_temp_form;
                 }
                 if ui
-                    .add_enabled(!busy && has_backup, egui::Button::new("↩ 恢复上次"))
+                    .add_enabled(!busy && has_backup, egui::Button::new("恢复上次"))
                     .clicked()
                 {
                     action = Some(QuickPanelAction::RestorePrevious);
@@ -319,12 +338,12 @@ fn quick_profile_button(
     let stroke = if active {
         egui::Stroke::new(1.0_f32, palette.accent)
     } else {
-        egui::Stroke::new(1.0_f32, palette.card_border)
+        egui::Stroke::new(1.0_f32, palette.hairline)
     };
     let resp = egui::Frame::new()
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(egui::CornerRadius::same(8))
+        .corner_radius(egui::CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -346,6 +365,6 @@ fn quick_profile_button(
             });
         })
         .response
-        .interact(egui::Sense::click());
+        .interact(Sense::click());
     !busy && resp.clicked()
 }

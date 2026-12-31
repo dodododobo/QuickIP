@@ -1,4 +1,16 @@
-//! Windows 11 DWM Backdrop Engine (Mica / Mica Alt / Acrylic) + SetWindowCompositionAttribute (Liquid Glass).
+//! Windows 11 DWM Backdrop Engine (Solid / Mica / Mica Alt / Acrylic / Liquid Glass).
+//!
+//! Key Windows 11 DWM rules for translucent OpenGL (`eframe`/`egui_glow`) windows:
+//! 1. Extend DWM frame into client area (`MARGINS { -1, -1, -1, -1 }`) so DWM composites
+//!    behind the per-pixel alpha OpenGL swapchain.
+//! 2. On Windows 11 22H2+, `DWMWA_SYSTEMBACKDROP_TYPE` (`38`) is the authoritative backdrop API:
+//!    - `DWMSBT_NONE (1)` = Solid
+//!    - `DWMSBT_MAINWINDOW (2)` = Mica
+//!    - `DWMSBT_TRANSIENTWINDOW (3)` = Acrylic (also used as the live blur base for Liquid Glass)
+//!    - `DWMSBT_TABBEDWINDOW (4)` = Mica Alt
+//! 3. Do NOT mix `DWMSBT_NONE` with `SetWindowCompositionAttribute` on Windows 11, because
+//!    `DWMSBT_NONE` disables backdrop composition. Only fall back to `SetWindowCompositionAttribute`
+//!    if `DWMWA_SYSTEMBACKDROP_TYPE` fails (e.g. Windows 10).
 
 use crate::model::{GlassConfig, WindowMaterial};
 
@@ -17,6 +29,7 @@ mod win {
 
     const DWMWA_USE_IMMERSIVE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
     const DWMWA_WINDOW_CORNER_PREFERENCE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(33);
+    const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
     const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(38);
 
     const DWMWCP_ROUND: i32 = 2;
@@ -67,7 +80,7 @@ mod win {
             let func: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
             let mut policy = AccentPolicy {
                 accent_state: state,
-                accent_flags: 2,
+                accent_flags: 0,
                 gradient_color: gradient_abgr,
                 animation_id: 0,
             };
@@ -91,7 +104,7 @@ mod win {
         };
 
         unsafe {
-            // 1. Dark / Light title bar & immersive mode
+            // 1. Dark / Light immersive mode (affects Mica/Acrylic tint & system menus)
             let dark_val: i32 = if dark { 1 } else { 0 };
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -100,7 +113,7 @@ mod win {
                 std::mem::size_of::<i32>() as u32,
             );
 
-            // 2. Rounded Windows 11 corners
+            // 2. Native Windows 11 rounded corners + subtle border
             let corner: i32 = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -109,7 +122,21 @@ mod win {
                 std::mem::size_of::<i32>() as u32,
             );
 
-            // 3. Extend glass frame into client area for translucent materials
+            let border_color: u32 = if material == WindowMaterial::LiquidGlass {
+                if dark { 0x0060_4C3C } else { 0x00EA_DFD6 } // subtle glass rim (0x00BBGGRR)
+            } else if dark {
+                0x003E_322D
+            } else {
+                0x00E4_DDD6
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            // 3. Extend DWM glass sheet across entire client area
             let margins = if material == WindowMaterial::Solid {
                 MARGINS {
                     cxLeftWidth: 0,
@@ -127,7 +154,7 @@ mod win {
             };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-            // 4. Configure DWM backdrop or SetWindowCompositionAttribute
+            // 4. Apply DWM System Backdrop (Win11 22H2+ native) with Win10 fallback
             match material {
                 WindowMaterial::Solid => {
                     set_composition_accent(hwnd, ACCENT_DISABLED, 0);
@@ -162,30 +189,38 @@ mod win {
                 WindowMaterial::Acrylic => {
                     set_composition_accent(hwnd, ACCENT_DISABLED, 0);
                     let backdrop = DWMSBT_TRANSIENTWINDOW;
-                    let _ = DwmSetWindowAttribute(
+                    let res = DwmSetWindowAttribute(
                         hwnd,
                         DWMWA_SYSTEMBACKDROP_TYPE,
                         (&backdrop as *const i32).cast(),
                         std::mem::size_of::<i32>() as u32,
                     );
+                    if res.is_err() {
+                        let abgr: u32 = if dark { 0x9920_1A16 } else { 0x99F8_F4F0 };
+                        set_composition_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
+                    }
                 }
                 WindowMaterial::LiquidGlass => {
-                    let backdrop = DWMSBT_NONE;
-                    let _ = DwmSetWindowAttribute(
+                    // Use Windows 11 native Acrylic host blur (guaranteed real-time blur on 22H2/23H2/24H2)
+                    // and layer our per-pixel adjustable liquid glass tint & specular rim in egui.
+                    let backdrop = DWMSBT_TRANSIENTWINDOW;
+                    let res = DwmSetWindowAttribute(
                         hwnd,
                         DWMWA_SYSTEMBACKDROP_TYPE,
                         (&backdrop as *const i32).cast(),
                         std::mem::size_of::<i32>() as u32,
                     );
-                    // Compute live ABGR tint driven by tint_strength and theme
-                    let alpha = ((glass.tint_strength.clamp(0.05, 0.95)) * 170.0) as u32;
-                    let (r, g, b): (u32, u32, u32) = if dark {
-                        (18, 26, 40)
-                    } else {
-                        (242, 247, 255)
-                    };
-                    let abgr = (alpha << 24) | (b << 16) | (g << 8) | r;
-                    set_composition_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
+                    if res.is_err() {
+                        // Windows 10 fallback via SetWindowCompositionAttribute
+                        let alpha = ((glass.tint_strength.clamp(0.08, 0.90)) * 180.0) as u32;
+                        let (r, g, b): (u32, u32, u32) = if dark {
+                            (18, 22, 30)
+                        } else {
+                            (244, 248, 255)
+                        };
+                        let abgr = (alpha << 24) | (b << 16) | (g << 8) | r;
+                        set_composition_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, abgr);
+                    }
                 }
             }
         }

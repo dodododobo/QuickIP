@@ -1,12 +1,15 @@
+//! Argus-style Profiles & Static Multi-IPv4 Editor Panel (clean, emoji-free, high density).
+
 use crate::model::{Address, NetConfig};
 use crate::network::AdapterSnapshot;
+use crate::ui::icons::{icon_button, Icon};
 use crate::ui::theme::{glass_card, status_pill, Palette};
-use egui::{RichText, Ui};
+use egui::{Color32, RichText, Sense, Ui};
 
 #[derive(Debug, Clone)]
 pub struct ProfileEditorState {
     pub search_query: String,
-    pub selected_index: Option<usize>, // None = builtin DHCP or new unsaved
+    pub selected_index: Option<usize>,
     pub is_builtin_dhcp: bool,
     pub draft: NetConfig,
     pub dns_input: String,
@@ -91,30 +94,71 @@ pub enum ProfileAction {
     ExportProfiles,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_profiles(
     ui: &mut Ui,
     palette: &Palette,
     profiles: &[NetConfig],
     editor: &mut ProfileEditorState,
     snapshot: Option<&AdapterSnapshot>,
+    global_search: &str,
     has_backup: bool,
     busy: bool,
 ) -> Option<ProfileAction> {
     let mut action: Option<ProfileAction> = None;
 
+    let active_query = if !global_search.trim().is_empty() {
+        global_search.trim().to_ascii_lowercase()
+    } else {
+        editor.search_query.trim().to_ascii_lowercase()
+    };
+
     ui.columns(2, |cols| {
-        // Left column: Profile List + Search + Import/Export
+        // Left: Saved Profiles List
         glass_card(&mut cols[0], palette, |ui| {
+            ui.set_min_height(ui.available_height() - 4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("命名方案").size(15.0).strong());
+                ui.label(
+                    RichText::new(format!("命名方案 ({})", profiles.len()))
+                        .size(13.5)
+                        .strong()
+                        .color(palette.text_primary),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("导出").clicked() {
+                    if icon_button(
+                        ui,
+                        Icon::Export,
+                        24.0,
+                        palette.text_secondary,
+                        palette.card_hover,
+                        "导出方案为 JSON",
+                    )
+                    .clicked()
+                    {
                         action = Some(ProfileAction::ExportProfiles);
                     }
-                    if ui.small_button("导入").clicked() {
+                    if icon_button(
+                        ui,
+                        Icon::Import,
+                        24.0,
+                        palette.text_secondary,
+                        palette.card_hover,
+                        "从 JSON 导入方案",
+                    )
+                    .clicked()
+                    {
                         action = Some(ProfileAction::ImportProfiles);
                     }
-                    if ui.small_button("＋ 新建").clicked() {
+                    if icon_button(
+                        ui,
+                        Icon::Plus,
+                        24.0,
+                        palette.accent,
+                        palette.accent_soft,
+                        "新建方案",
+                    )
+                    .clicked()
+                    {
                         editor.load_config(
                             &NetConfig {
                                 name: String::new(),
@@ -133,33 +177,28 @@ pub fn show_profiles(
             ui.add_space(6.0);
             ui.add(
                 egui::TextEdit::singleline(&mut editor.search_query)
-                    .hint_text("搜索方案名 / IP / DNS…")
+                    .hint_text("筛选方案名 / IP / DNS…")
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(8.0);
 
             egui::ScrollArea::vertical()
                 .id_salt("profiles_list_scroll")
-                .max_height(430.0)
                 .show(ui, |ui| {
-                    // Builtin DHCP profile
                     let dhcp_cfg = NetConfig::builtin_dhcp();
                     let dhcp_active = snapshot
                         .map(|s| dhcp_cfg.matches_full(&s.settings))
                         .unwrap_or(false);
-                    let q = editor.search_query.trim().to_ascii_lowercase();
-                    if q.is_empty() || "自动获取 dhcp".contains(&q) {
+                    if active_query.is_empty() || "自动获取 dhcp".contains(&active_query) {
                         profile_row(
                             ui,
                             palette,
                             "自动获取 (DHCP)",
-                            "IPv4 与 DNS 均自动获取",
+                            "IPv4 与 DNS 自动获取",
                             editor.is_builtin_dhcp,
                             dhcp_active,
                             false,
-                            || {
-                                editor.load_config(&dhcp_cfg, None, true);
-                            },
+                            || editor.load_config(&dhcp_cfg, None, true),
                             || {},
                         );
                         ui.add_space(4.0);
@@ -169,10 +208,13 @@ pub fn show_profiles(
                         let subtitle = if prof.dhcp {
                             "DHCP 自动获取".to_string()
                         } else {
-                            let ips: Vec<String> = prof.addresses.iter().map(Address::cidr).collect();
-                            ips.join(" · ")
+                            prof.addresses
+                                .iter()
+                                .map(Address::cidr)
+                                .collect::<Vec<_>>()
+                                .join(" · ")
                         };
-                        if !q.is_empty() {
+                        if !active_query.is_empty() {
                             let hay = format!(
                                 "{} {} {} {}",
                                 prof.name,
@@ -181,12 +223,13 @@ pub fn show_profiles(
                                 prof.dns.join(" ")
                             )
                             .to_ascii_lowercase();
-                            if !hay.contains(&q) {
+                            if !hay.contains(&active_query) {
                                 continue;
                             }
                         }
 
-                        let selected = !editor.is_builtin_dhcp && editor.selected_index == Some(idx);
+                        let selected =
+                            !editor.is_builtin_dhcp && editor.selected_index == Some(idx);
                         let active = snapshot
                             .map(|s| prof.matches_full(&s.settings))
                             .unwrap_or(false);
@@ -215,8 +258,9 @@ pub fn show_profiles(
                 });
         });
 
-        // Right column: Profile Editor & Apply
+        // Right: Profile Editor Form
         glass_card(&mut cols[1], palette, |ui| {
+            ui.set_min_height(ui.available_height() - 4.0);
             ui.horizontal(|ui| {
                 let title = if editor.is_builtin_dhcp {
                     "内置方案 · 自动获取"
@@ -225,14 +269,10 @@ pub fn show_profiles(
                 } else {
                     "新建网络方案"
                 };
-                ui.label(RichText::new(title).size(15.0).strong());
+                ui.label(RichText::new(title).size(13.5).strong().color(palette.text_primary));
                 if let Some(snap) = snapshot {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("从当前网卡载入")
-                            .on_hover_text("将当前网卡的配置填入下方表单")
-                            .clicked()
-                        {
+                        if ui.small_button("从当前网卡载入").clicked() {
                             let mut copied = snap.settings.clone();
                             copied.name = editor.draft.name.clone();
                             editor.load_config(&copied, editor.selected_index, false);
@@ -241,22 +281,24 @@ pub fn show_profiles(
                 }
             });
 
+            ui.add_space(6.0);
+            ui.separator();
             ui.add_space(8.0);
 
             egui::ScrollArea::vertical()
                 .id_salt("profile_editor_scroll")
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!editor.is_builtin_dhcp, |ui| {
-                        ui.label(RichText::new("方案名称").size(12.5).color(palette.text_muted));
+                        ui.label(RichText::new("方案名称").size(11.5).color(palette.text_muted));
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.draft.name)
-                                .hint_text("例如：产线 A · PLC 与相机")
+                                .hint_text("例如：产线 A · PLC 与工业相机")
                                 .desired_width(f32::INFINITY),
                         );
                         ui.add_space(8.0);
 
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("IPv4 模式").size(12.5).color(palette.text_muted));
+                            ui.label(RichText::new("IPv4 模式").size(11.5).color(palette.text_muted));
                             ui.radio_value(&mut editor.draft.dhcp, false, "手动静态");
                             ui.radio_value(&mut editor.draft.dhcp, true, "自动获取 (DHCP)");
                         });
@@ -268,11 +310,11 @@ pub fn show_profiles(
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("静态 IPv4 地址（支持 255.255.255.0 或 /24）")
-                                    .size(12.5)
+                                    .size(11.5)
                                     .color(palette.text_muted),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("＋ 添加 IP 地址").clicked() {
+                                if ui.small_button("+ 添加 IP").clicked() {
                                     editor
                                         .draft
                                         .addresses
@@ -289,14 +331,24 @@ pub fn show_profiles(
                                 ui.add(
                                     egui::TextEdit::singleline(&mut row.ip)
                                         .hint_text("192.168.10.100")
-                                        .desired_width(145.0),
+                                        .desired_width(135.0),
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut row.mask)
-                                        .hint_text("255.255.255.0 或 /24")
-                                        .desired_width(120.0),
+                                        .hint_text("255.255.255.0 / /24")
+                                        .desired_width(115.0),
                                 );
-                                if count > 1 && ui.small_button("✕").clicked() {
+                                if count > 1
+                                    && icon_button(
+                                        ui,
+                                        Icon::Trash,
+                                        22.0,
+                                        palette.danger,
+                                        palette.danger_bg,
+                                        "删除此 IP 行",
+                                    )
+                                    .clicked()
+                                {
                                     remove_idx = Some(i);
                                 }
                             });
@@ -306,11 +358,11 @@ pub fn show_profiles(
                             editor.draft.addresses.remove(idx);
                         }
 
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("默认网关（可选）").size(12.5).color(palette.text_muted));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("默认网关（可选）").size(11.5).color(palette.text_muted));
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.draft.gateway)
-                                .hint_text("直连设备可留空，如 192.168.10.1")
+                                .hint_text("直连设备可留空，例如 192.168.10.1")
                                 .desired_width(f32::INFINITY),
                         );
                     }
@@ -318,8 +370,8 @@ pub fn show_profiles(
                     ui.add_space(8.0);
                     ui.add_enabled_ui(!editor.is_builtin_dhcp, |ui| {
                         ui.label(
-                            RichText::new("DNS 服务器（多个用逗号分隔，留空为自动获取）")
-                                .size(12.5)
+                            RichText::new("DNS 服务器（多个用逗号分隔，留空自动获取）")
+                                .size(11.5)
                                 .color(palette.text_muted),
                         );
                         ui.add(
@@ -339,19 +391,8 @@ pub fn show_profiles(
                     ui.add_space(10.0);
 
                     ui.horizontal_wrapped(|ui| {
-                        if !editor.is_builtin_dhcp && ui.add_enabled(!busy, egui::Button::new("💾 保存方案")).clicked() {
-                            if editor.draft.name.trim().is_empty() {
-                                editor.validation_error = Some("请先填写方案名称。".to_string());
-                            } else if let Ok(cfg) = editor.build_validated(false) {
-                                action = Some(ProfileAction::SaveProfile {
-                                    index: editor.selected_index,
-                                    config: cfg,
-                                });
-                            }
-                        }
-
                         let apply_btn = egui::Button::new(
-                            RichText::new("⚡ 应用配置").color(egui::Color32::WHITE).strong(),
+                            RichText::new("应用配置").color(Color32::WHITE).strong(),
                         )
                         .fill(palette.accent);
                         if ui.add_enabled(!busy && snapshot.is_some(), apply_btn).clicked() {
@@ -359,6 +400,19 @@ pub fn show_profiles(
                                 action = Some(ProfileAction::ApplyConfig {
                                     config: cfg,
                                     dns_only: false,
+                                });
+                            }
+                        }
+
+                        if !editor.is_builtin_dhcp
+                            && ui.add_enabled(!busy, egui::Button::new("保存方案")).clicked()
+                        {
+                            if editor.draft.name.trim().is_empty() {
+                                editor.validation_error = Some("请先填写方案名称。".to_string());
+                            } else if let Ok(cfg) = editor.build_validated(false) {
+                                action = Some(ProfileAction::SaveProfile {
+                                    index: editor.selected_index,
+                                    config: cfg,
                                 });
                             }
                         }
@@ -377,8 +431,7 @@ pub fn show_profiles(
                         }
 
                         if ui
-                            .add_enabled(!busy && has_backup, egui::Button::new("↩ 恢复上次"))
-                            .on_hover_text("将当前网卡恢复到最近一次修改前的备份")
+                            .add_enabled(!busy && has_backup, egui::Button::new("恢复上次"))
                             .clicked()
                         {
                             action = Some(ProfileAction::RestorePrevious);
@@ -406,19 +459,19 @@ fn profile_row(
     let fill = if selected {
         palette.accent_soft
     } else {
-        egui::Color32::TRANSPARENT
+        Color32::TRANSPARENT
     };
     let stroke = if selected {
         egui::Stroke::new(1.0_f32, palette.accent)
     } else {
-        egui::Stroke::new(1.0_f32, palette.card_border)
+        egui::Stroke::new(1.0_f32, palette.hairline)
     };
 
     let resp = egui::Frame::new()
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(10, 7))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -431,13 +484,22 @@ fn profile_row(
                     ui.label(
                         RichText::new(subtitle)
                             .monospace()
-                            .size(11.5)
+                            .size(11.0)
                             .color(palette.text_muted),
                     );
                 });
                 if deletable {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("删除").clicked() {
+                        if icon_button(
+                            ui,
+                            Icon::Trash,
+                            22.0,
+                            palette.text_muted,
+                            palette.danger_bg,
+                            "删除方案",
+                        )
+                        .clicked()
+                        {
                             on_delete();
                         }
                     });
@@ -445,7 +507,7 @@ fn profile_row(
             });
         })
         .response
-        .interact(egui::Sense::click());
+        .interact(Sense::click());
 
     if resp.clicked() {
         on_select();

@@ -95,16 +95,16 @@ pub struct GlassConfig {
 }
 
 fn default_window_opacity() -> f32 {
-    0.72
+    0.28
 }
 fn default_tint_strength() -> f32 {
-    0.42
+    0.35
 }
 fn default_specular_border() -> f32 {
-    0.75
+    0.72
 }
 fn default_card_frost() -> f32 {
-    0.58
+    0.46
 }
 
 impl Default for GlassConfig {
