@@ -1,0 +1,446 @@
+//! Native Windows system tray icon via Shell_NotifyIconW with dynamic status colors and popup menu.
+
+use crate::platform::{TrayEvent, TrayStatus};
+use std::sync::mpsc::Sender;
+
+pub struct TrayController {
+    #[cfg(windows)]
+    inner: win::WinTrayHandle,
+}
+
+impl TrayController {
+    pub fn start(event_tx: Sender<TrayEvent>, ctx: egui::Context) -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                inner: win::WinTrayHandle::spawn(event_tx, ctx),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (event_tx, ctx);
+            Self {}
+        }
+    }
+
+    pub fn update(&self, status: TrayStatus, tooltip: &str) {
+        #[cfg(windows)]
+        self.inner.update(status, tooltip);
+        #[cfg(not(windows))]
+        {
+            let _ = (status, tooltip);
+        }
+    }
+
+    pub fn notify(&self, title: &str, body: &str, is_error: bool) {
+        #[cfg(windows)]
+        self.inner.notify(title, body, is_error);
+        #[cfg(not(windows))]
+        {
+            let _ = (title, body, is_error);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        #[cfg(windows)]
+        self.inner.shutdown();
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HBITMAP,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+        NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
+        GWLP_USERDATA, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+
+    const WM_TRAY_CALLBACK: u32 = WM_APP + 41;
+    const WM_TRAY_UPDATE: u32 = WM_APP + 42;
+    const WM_TRAY_NOTIFY: u32 = WM_APP + 43;
+    const WM_TRAY_SHUTDOWN: u32 = WM_APP + 44;
+
+    const CMD_OPEN_MAIN: usize = 1001;
+    const CMD_OPEN_QUICK: usize = 1002;
+    const CMD_REFRESH: usize = 1003;
+    const CMD_SETTINGS: usize = 1004;
+    const CMD_EXIT: usize = 1005;
+
+    struct SharedTrayState {
+        status: TrayStatus,
+        tooltip: String,
+        balloon_title: String,
+        balloon_body: String,
+        balloon_error: bool,
+    }
+
+    struct WindowContext {
+        tx: Sender<TrayEvent>,
+        egui_ctx: egui::Context,
+        shared: Arc<Mutex<SharedTrayState>>,
+        taskbar_created_msg: u32,
+        activate_msg: u32,
+        nid: NOTIFYICONDATAW,
+        icon_static: HICON,
+        icon_dhcp: HICON,
+        icon_disconnected: HICON,
+        icon_error: HICON,
+    }
+
+    pub struct WinTrayHandle {
+        hwnd: Arc<Mutex<Option<isize>>>,
+        shared: Arc<Mutex<SharedTrayState>>,
+    }
+
+    impl WinTrayHandle {
+        pub fn spawn(tx: Sender<TrayEvent>, egui_ctx: egui::Context) -> Self {
+            let shared = Arc::new(Mutex::new(SharedTrayState {
+                status: TrayStatus::Disconnected,
+                tooltip: "QuickIP v2.0".to_string(),
+                balloon_title: String::new(),
+                balloon_body: String::new(),
+                balloon_error: false,
+            }));
+            let hwnd_holder = Arc::new(Mutex::new(None));
+
+            let shared_bg = Arc::clone(&shared);
+            let hwnd_bg = Arc::clone(&hwnd_holder);
+
+            thread::spawn(move || unsafe {
+                let hinstance = GetModuleHandleW(None).unwrap_or_default();
+                let class_name = to_wide("QuickIPv2TrayWindow");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(wnd_proc),
+                    hInstance: hinstance.into(),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+
+                let Ok(hwnd) = CreateWindowExW(
+                    Default::default(),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(class_name.as_ptr()),
+                    WS_OVERLAPPEDWINDOW,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    0,
+                    0,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                ) else {
+                    return;
+                };
+
+                *hwnd_bg.lock().unwrap() = Some(hwnd.0 as isize);
+
+                let taskbar_msg = RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr()));
+                let activate_msg = RegisterWindowMessageW(PCWSTR(
+                    to_wide("QuickIP_v2_Activate_Instance").as_ptr(),
+                ));
+
+                let icon_static = create_status_icon(0x20, 0x5B, 0xE7);
+                let icon_dhcp = create_status_icon(0x16, 0xA3, 0x4A);
+                let icon_disconnected = create_status_icon(0xEA, 0x58, 0x0C);
+                let icon_error = create_status_icon(0xDC, 0x26, 0x26);
+
+                let mut nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: 1,
+                    uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                    uCallbackMessage: WM_TRAY_CALLBACK,
+                    hIcon: icon_disconnected,
+                    ..Default::default()
+                };
+                write_wide_buf(&mut nid.szTip, "QuickIP v2.0");
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+                let ctx_box = Box::new(WindowContext {
+                    tx,
+                    egui_ctx,
+                    shared: shared_bg,
+                    taskbar_created_msg: taskbar_msg,
+                    activate_msg,
+                    nid,
+                    icon_static,
+                    icon_dhcp,
+                    icon_disconnected,
+                    icon_error,
+                });
+                let ctx_ptr = Box::into_raw(ctx_box);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).into() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                let boxed = Box::from_raw(ctx_ptr);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &boxed.nid);
+                let _ = DestroyIcon(boxed.icon_static);
+                let _ = DestroyIcon(boxed.icon_dhcp);
+                let _ = DestroyIcon(boxed.icon_disconnected);
+                let _ = DestroyIcon(boxed.icon_error);
+            });
+
+            Self {
+                hwnd: hwnd_holder,
+                shared,
+            }
+        }
+
+        pub fn update(&self, status: TrayStatus, tooltip: &str) {
+            if let Ok(mut s) = self.shared.lock() {
+                s.status = status;
+                s.tooltip = tooltip.to_string();
+            }
+            if let Some(raw) = *self.hwnd.lock().unwrap() {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut std::ffi::c_void),
+                        WM_TRAY_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+
+        pub fn notify(&self, title: &str, body: &str, is_error: bool) {
+            if let Ok(mut s) = self.shared.lock() {
+                s.balloon_title = title.to_string();
+                s.balloon_body = body.to_string();
+                s.balloon_error = is_error;
+            }
+            if let Some(raw) = *self.hwnd.lock().unwrap() {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut std::ffi::c_void),
+                        WM_TRAY_NOTIFY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+
+        pub fn shutdown(&self) {
+            if let Some(raw) = *self.hwnd.lock().unwrap() {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut std::ffi::c_void),
+                        WM_TRAY_SHUTDOWN,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowContext;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let ctx = &mut *ptr;
+
+        if msg == ctx.taskbar_created_msg && msg != 0 {
+            let _ = Shell_NotifyIconW(NIM_ADD, &ctx.nid);
+            return LRESULT(0);
+        }
+        if msg == ctx.activate_msg && msg != 0 {
+            let _ = ctx.tx.send(TrayEvent::ShowMainWindow);
+            ctx.egui_ctx.request_repaint();
+            return LRESULT(0);
+        }
+
+        match msg {
+            WM_TRAY_CALLBACK => {
+                let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+                match mouse_msg {
+                    WM_LBUTTONUP => {
+                        let _ = ctx.tx.send(TrayEvent::ToggleQuickPanel);
+                        ctx.egui_ctx.request_repaint();
+                    }
+                    WM_LBUTTONDBLCLK => {
+                        let _ = ctx.tx.send(TrayEvent::ShowMainWindow);
+                        ctx.egui_ctx.request_repaint();
+                    }
+                    WM_RBUTTONUP => {
+                        show_context_menu(hwnd);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                let cmd = wparam.0 & 0xFFFF;
+                let evt = match cmd {
+                    CMD_OPEN_MAIN => Some(TrayEvent::ShowMainWindow),
+                    CMD_OPEN_QUICK => Some(TrayEvent::ToggleQuickPanel),
+                    CMD_REFRESH => Some(TrayEvent::RefreshAdapters),
+                    CMD_SETTINGS => Some(TrayEvent::OpenSettings),
+                    CMD_EXIT => Some(TrayEvent::ExitApp),
+                    _ => None,
+                };
+                if let Some(e) = evt {
+                    let _ = ctx.tx.send(e);
+                    ctx.egui_ctx.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_TRAY_UPDATE => {
+                if let Ok(s) = ctx.shared.lock() {
+                    ctx.nid.hIcon = match s.status {
+                        TrayStatus::StaticIp => ctx.icon_static,
+                        TrayStatus::Dhcp => ctx.icon_dhcp,
+                        TrayStatus::Disconnected => ctx.icon_disconnected,
+                        TrayStatus::Error => ctx.icon_error,
+                    };
+                    ctx.nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+                    write_wide_buf(&mut ctx.nid.szTip, &s.tooltip);
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &ctx.nid);
+                }
+                LRESULT(0)
+            }
+            WM_TRAY_NOTIFY => {
+                if let Ok(s) = ctx.shared.lock() {
+                    ctx.nid.uFlags = NIF_INFO;
+                    ctx.nid.dwInfoFlags = if s.balloon_error { NIIF_ERROR } else { NIIF_INFO };
+                    write_wide_buf(&mut ctx.nid.szInfoTitle, &s.balloon_title);
+                    write_wide_buf(&mut ctx.nid.szInfo, &s.balloon_body);
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &ctx.nid);
+                }
+                LRESULT(0)
+            }
+            WM_TRAY_SHUTDOWN => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    unsafe fn show_context_menu(hwnd: HWND) {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_MAIN, PCWSTR(to_wide("打开 QuickIP 主窗口").as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_QUICK, PCWSTR(to_wide("打开快捷面板").as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, PCWSTR(to_wide("刷新网卡状态").as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, PCWSTR(to_wide("外观与偏好设置").as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(to_wide("退出 QuickIP").as_ptr()));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+        let _ = DestroyMenu(menu);
+    }
+
+    unsafe fn create_status_icon(r: u8, g: u8, b: u8) -> HICON {
+        const SIZE: i32 = 32;
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: SIZE,
+                biHeight: -SIZE, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(color_bmp) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            return HICON::default();
+        };
+
+        if !bits.is_null() {
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize);
+            let center = (SIZE as f32 - 1.0) / 2.0;
+            let outer_r = 14.0f32;
+            let inner_r = 5.5f32;
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    let dx = x as f32 - center;
+                    let dy = y as f32 - center;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let px = if dist <= outer_r {
+                        let is_dot = dist <= inner_r;
+                        let is_ring = dist > outer_r - 2.0;
+                        let (pr, pg, pb, pa) = if is_dot {
+                            (255u32, 255u32, 255u32, 245u32)
+                        } else if is_ring {
+                            (255u32, 255u32, 255u32, 180u32)
+                        } else {
+                            (r as u32, g as u32, b as u32, 255u32)
+                        };
+                        (pa << 24) | (pr << 16) | (pg << 8) | pb
+                    } else {
+                        0u32
+                    };
+                    pixels[(y * SIZE + x) as usize] = px;
+                }
+            }
+        }
+
+        let mask_bmp: HBITMAP = CreateBitmap(SIZE, SIZE, 1, 1, None);
+        let ii = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&ii).unwrap_or_default();
+        let _ = DeleteObject(color_bmp);
+        let _ = DeleteObject(mask_bmp);
+        icon
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn write_wide_buf(buf: &mut [u16], text: &str) {
+        buf.fill(0);
+        for (i, ch) in text.encode_utf16().take(buf.len().saturating_sub(1)).enumerate() {
+            buf[i] = ch;
+        }
+    }
+}
