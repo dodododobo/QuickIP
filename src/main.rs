@@ -19,8 +19,9 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("QuickIP")
-            .with_inner_size([920.0, 650.0])
-            .with_min_inner_size([800.0, 560.0]),
+            .with_inner_size([940.0, 650.0])
+            .with_min_inner_size([820.0, 560.0])
+            .with_transparent(true),
         ..Default::default()
     };
 

@@ -110,6 +110,66 @@ pub fn is_system_dark_mode() -> bool {
     }
 }
 
+/// Reads the Windows 11 system accent color `(r, g, b)` from `HKCU\Software\Microsoft\Windows\DWM\AccentColor`.
+/// Returns `None` if unavailable, allowing fallback to official WinUI 3 blue (`#0067C0` / `#60CDFF`).
+pub fn system_accent_rgb() -> Option<(u8, u8, u8)> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+            REG_DWORD, REG_VALUE_TYPE,
+        };
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\DWM"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let val_name: Vec<u16> = "AccentColor"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let mut val_type = REG_VALUE_TYPE::default();
+            let mut data: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(&mut data as *mut u32 as *mut u8),
+                Some(&mut len),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            if ok && val_type == REG_DWORD && data != 0 {
+                // DWM AccentColor is stored as 0xAABBGGRR
+                let r = (data & 0xFF) as u8;
+                let g = ((data >> 8) & 0xFF) as u8;
+                let b = ((data >> 16) & 0xFF) as u8;
+                return Some((r, g, b));
+            }
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 const TASK_NAME: &str = "QuickIP-AutoStart";
 
 pub fn is_startup_task_enabled() -> Result<bool, String> {

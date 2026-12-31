@@ -1,9 +1,12 @@
-//! Exact QuickIP v1.1 Tray Quick Panel (`Quick.xaml`) in native Rust.
+//! Standard WinUI 3 Tray Flyout (`QuickIP 快捷面板`).
 
 use crate::model::{ipv4, Address, NetConfig};
 use crate::network::{AdapterInfo, AdapterSnapshot};
-use crate::ui::theme::{paint_quickip_logo, segmented_option, Palette};
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, ViewportBuilder, ViewportId};
+use crate::ui::theme::{paint_brand_icon, winui_seg_btn, WinUiPalette};
+use egui::{
+    vec2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, ViewportBuilder,
+    ViewportId,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TempIpMode {
@@ -52,7 +55,7 @@ pub enum QuickPanelAction {
 #[allow(clippy::too_many_arguments)]
 pub fn show_quick_panel_viewport(
     ctx: &egui::Context,
-    palette: &Palette,
+    palette: &WinUiPalette,
     state: &mut QuickPanelState,
     adapters: &[AdapterInfo],
     selected_guid: &str,
@@ -66,10 +69,10 @@ pub fn show_quick_panel_viewport(
     }
 
     let mut action: Option<QuickPanelAction> = None;
-    let id = ViewportId::from_hash_of("quickip_v1_quick_panel");
+    let id = ViewportId::from_hash_of("quickip_winui3_flyout");
     let builder = ViewportBuilder::default()
-        .with_title("QuickIP 快速配置")
-        .with_inner_size([368.0, 480.0])
+        .with_title("QuickIP 快捷面板")
+        .with_inner_size([364.0, 488.0])
         .with_resizable(false)
         .with_always_on_top()
         .with_decorations(false);
@@ -81,28 +84,31 @@ pub fn show_quick_panel_viewport(
         }
 
         let shell = Frame::new()
-            .fill(palette.surface)
-            .stroke(Stroke::new(1.0_f32, palette.line))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(18, 14));
+            .fill(palette.card_solid)
+            .stroke(Stroke::new(1.0_f32, palette.stroke_strong))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(16));
 
         egui::CentralPanel::default().frame(shell).show(ctx, |ui| {
-            // Header: Logo + QuickIP | Theme + Settings
+            // Header
             ui.horizontal(|ui| {
-                paint_quickip_logo(ui, palette, 28.0);
+                paint_brand_icon(ui, palette, 24.0);
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("QuickIP")
-                        .size(19.0)
+                    RichText::new("QuickIP 快捷面板")
+                        .size(14.5)
                         .strong()
-                        .color(palette.ink),
+                        .color(palette.text),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("设置").clicked() {
+                    if ui.small_button("关闭").clicked() {
+                        action = Some(QuickPanelAction::Close);
+                    }
+                    if ui.small_button("设置").clicked() {
                         action = Some(QuickPanelAction::OpenSettings);
                     }
                     if ui
-                        .button(if palette.dark { "浅色" } else { "深色" })
+                        .small_button(if palette.dark { "浅色" } else { "深色" })
                         .clicked()
                     {
                         action = Some(QuickPanelAction::CycleTheme);
@@ -112,13 +118,13 @@ pub fn show_quick_panel_viewport(
 
             ui.add_space(10.0);
 
-            // Adapter ComboBox
+            // Adapter selector
             let current_name = adapters
                 .iter()
                 .find(|a| a.guid == selected_guid)
                 .map(AdapterInfo::display_label)
                 .unwrap_or_else(|| "未选择网卡".to_string());
-            egui::ComboBox::from_id_salt("quick_cards_combo")
+            egui::ComboBox::from_id_salt("flyout_adapter_combo")
                 .selected_text(current_name)
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
@@ -134,33 +140,46 @@ pub fn show_quick_panel_viewport(
 
             ui.add_space(10.0);
 
-            // Current IP Card (PanelFill)
+            // Current IP Card
             Frame::new()
-                .fill(palette.panel_fill)
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(13, 10))
+                .fill(palette.subtle_bg)
+                .stroke(Stroke::new(1.0_f32, palette.stroke))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if let Some(snap) = snapshot {
                         ui.horizontal(|ui| {
-                            let state_text = if snap.connected { "已连接" } else { "未连接" };
-                            let state_color = if snap.connected {
-                                palette.online
+                            let speed = snap
+                                .adapter
+                                .as_ref()
+                                .map(AdapterInfo::format_speed)
+                                .unwrap_or_else(|| "—".into());
+                            let status_lbl = if snap.connected {
+                                format!("● 已连接 · {speed}")
                             } else {
-                                palette.muted
+                                "● 未连接".to_string()
                             };
-                            ui.label(RichText::new(state_text).size(12.0).color(state_color));
+                            ui.label(
+                                RichText::new(status_lbl)
+                                    .size(12.0)
+                                    .color(if snap.connected {
+                                        palette.success
+                                    } else {
+                                        palette.text_secondary
+                                    }),
+                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(
                                         RichText::new(if snap.settings.dhcp {
-                                            "自动获取 (DHCP)"
+                                            "DHCP"
                                         } else {
                                             "静态 IP"
                                         })
                                         .size(12.0)
-                                        .color(palette.muted),
+                                        .color(palette.text_secondary),
                                     );
                                 },
                             );
@@ -174,31 +193,36 @@ pub fn show_quick_panel_viewport(
                                 ips.join("\n")
                             })
                             .monospace()
-                            .size(15.0)
-                            .color(palette.ink),
+                            .size(14.0)
+                            .color(palette.text),
                         );
                     } else {
-                        ui.label(RichText::new("正在读取网卡状态…").color(palette.muted));
+                        ui.label(
+                            RichText::new("正在读取网卡状态…")
+                                .size(12.5)
+                                .color(palette.text_secondary),
+                        );
                     }
                 });
 
             ui.add_space(12.0);
 
             if state.show_temp_form {
-                ui.label(RichText::new("临时 IP").strong().size(14.0));
+                ui.label(RichText::new("临时 IP").size(13.5).strong());
                 ui.add_space(8.0);
                 let is_dhcp = snapshot.map(|s| s.settings.dhcp).unwrap_or(true);
                 if is_dhcp {
                     state.temp_mode = TempIpMode::Replace;
                 }
                 Frame::new()
-                    .fill(palette.panel_fill)
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::same(3))
+                    .fill(palette.subtle_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.stroke))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::same(2))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.add_enabled_ui(!is_dhcp, |ui| {
-                                if segmented_option(
+                                if winui_seg_btn(
                                     ui,
                                     palette,
                                     state.temp_mode == TempIpMode::Append,
@@ -207,7 +231,7 @@ pub fn show_quick_panel_viewport(
                                     state.temp_mode = TempIpMode::Append;
                                 }
                             });
-                            if segmented_option(
+                            if winui_seg_btn(
                                 ui,
                                 palette,
                                 state.temp_mode == TempIpMode::Replace,
@@ -219,7 +243,7 @@ pub fn show_quick_panel_viewport(
                     });
 
                 ui.add_space(10.0);
-                ui.label(RichText::new("IP 地址").size(12.5).color(palette.muted));
+                ui.label(RichText::new("IPv4 地址").size(12.0).color(palette.text_secondary));
                 ui.add(
                     egui::TextEdit::singleline(&mut state.temp_ip)
                         .hint_text("192.168.10.200")
@@ -228,8 +252,8 @@ pub fn show_quick_panel_viewport(
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new("子网掩码或前缀长度")
-                        .size(12.5)
-                        .color(palette.muted),
+                        .size(12.0)
+                        .color(palette.text_secondary),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut state.temp_mask)
@@ -241,7 +265,7 @@ pub fn show_quick_panel_viewport(
                     TempIpMode::Append => "保留现有静态 IP、默认网关和 DNS，仅追加此地址。",
                     TempIpMode::Replace => "替换当前 IPv4 地址，清除默认网关并保留 DNS。",
                 };
-                ui.label(RichText::new(help).size(12.0).color(palette.muted));
+                ui.label(RichText::new(help).size(12.0).color(palette.text_secondary));
 
                 if let Some(err) = &state.temp_error {
                     ui.add_space(6.0);
@@ -251,23 +275,18 @@ pub fn show_quick_panel_viewport(
                 ui.add_space(10.0);
                 ui.columns(2, |cols| {
                     if cols[0]
-                        .add_sized([cols[0].available_width(), 34.0], egui::Button::new("取消"))
+                        .add_sized([cols[0].available_width(), 32.0], egui::Button::new("取消"))
                         .clicked()
                     {
                         state.show_temp_form = false;
                         state.temp_error = None;
                     }
                     let ok_btn = egui::Button::new(
-                        RichText::new("立即应用").color(Color32::WHITE).strong(),
+                        RichText::new("立即应用").color(palette.accent_text).strong(),
                     )
-                    .fill(palette.accent);
-                    if cols[1]
-                        .add_enabled(
-                            !busy,
-                            ok_btn,
-                        )
-                        .clicked()
-                    {
+                    .fill(palette.accent)
+                    .min_size(vec2(cols[1].available_width(), 32.0));
+                    if cols[1].add_enabled(!busy, ok_btn).clicked() {
                         match (
                             ipv4::parse_usable(state.temp_ip.trim(), "临时 IP"),
                             ipv4::normalize_mask(state.temp_mask.trim()),
@@ -290,27 +309,31 @@ pub fn show_quick_panel_viewport(
                     }
                 });
             } else {
-                ui.label(RichText::new("快速切换").strong().size(14.0));
+                ui.label(
+                    RichText::new("快速切换方案")
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                );
                 ui.add_space(6.0);
 
                 egui::ScrollArea::vertical()
-                    .max_height(210.0)
+                    .max_height(215.0)
                     .show(ui, |ui| {
                         let dhcp = NetConfig::builtin_dhcp();
                         let dhcp_active = snapshot
                             .map(|s| dhcp.matches_full(&s.settings))
                             .unwrap_or(false);
-                        if quick_profile_tile(
+                        if flyout_profile_tile(
                             ui,
                             palette,
-                            "自动获取",
-                            "IPv4 和 DNS 均自动获取",
+                            "自动获取 (DHCP)",
+                            "IPv4 与 DNS 均自动获取",
                             dhcp_active,
                             busy,
                         ) {
                             action = Some(QuickPanelAction::ApplyProfile(dhcp));
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(5.0);
                         for prof in profiles {
                             let active = snapshot
                                 .map(|s| prof.matches_full(&s.settings))
@@ -322,12 +345,12 @@ pub fn show_quick_panel_viewport(
                                     .iter()
                                     .map(Address::cidr)
                                     .collect::<Vec<_>>()
-                                    .join("、")
+                                    .join(" · ")
                             };
-                            if quick_profile_tile(ui, palette, &prof.name, &sub, active, busy) {
+                            if flyout_profile_tile(ui, palette, &prof.name, &sub, active, busy) {
                                 action = Some(QuickPanelAction::ApplyProfile(prof.clone()));
                             }
-                            ui.add_space(4.0);
+                            ui.add_space(5.0);
                         }
                     });
 
@@ -336,16 +359,19 @@ pub fn show_quick_panel_viewport(
                     if cols[0]
                         .add_enabled(
                             !busy && snapshot.is_some(),
-                            egui::Button::new(
-                                RichText::new("＋ 临时 IP").color(palette.blue),
-                            ),
+                            egui::Button::new("+ 临时 IP")
+                                .min_size(vec2(cols[0].available_width(), 32.0)),
                         )
                         .clicked()
                     {
                         state.show_temp_form = true;
                     }
                     if cols[1]
-                        .add_enabled(!busy && has_backup, egui::Button::new("恢复上次"))
+                        .add_enabled(
+                            !busy && has_backup,
+                            egui::Button::new("恢复上次")
+                                .min_size(vec2(cols[1].available_width(), 32.0)),
+                        )
                         .clicked()
                     {
                         action = Some(QuickPanelAction::RestorePrevious);
@@ -359,9 +385,13 @@ pub fn show_quick_panel_viewport(
             ui.vertical_centered(|ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("打开完整界面   ↗").color(palette.blue))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
+                        egui::Button::new(
+                            RichText::new("打开完整界面 ↗")
+                                .size(12.5)
+                                .color(palette.accent),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE),
                     )
                     .clicked()
                 {
@@ -374,43 +404,52 @@ pub fn show_quick_panel_viewport(
     action
 }
 
-fn quick_profile_tile(
+fn flyout_profile_tile(
     ui: &mut egui::Ui,
-    palette: &Palette,
+    palette: &WinUiPalette,
     title: &str,
     detail: &str,
     active: bool,
     busy: bool,
 ) -> bool {
     let fill = if active {
-        palette.active
+        palette.accent_soft
     } else {
-        Color32::TRANSPARENT
+        palette.subtle_bg
     };
-    let stroke = Stroke::new(1.0_f32, if active { palette.blue } else { palette.line });
+    let stroke = Stroke::new(
+        1.0_f32,
+        if active {
+            palette.accent
+        } else {
+            palette.stroke
+        },
+    );
     let resp = Frame::new()
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 8))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(title)
-                            .strong()
-                            .color(if active { palette.blue } else { palette.ink }),
-                    );
+                    ui.label(RichText::new(title).size(13.0).strong().color(palette.text));
                     ui.label(
                         RichText::new(detail)
-                            .size(12.0)
-                            .color(palette.muted),
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.text_secondary),
                     );
                 });
                 if active {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("当前").size(11.5).color(palette.online));
+                        ui.label(
+                            RichText::new("当前")
+                                .size(11.5)
+                                .strong()
+                                .color(palette.accent),
+                        );
                     });
                 }
             });

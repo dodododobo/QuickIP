@@ -3,19 +3,19 @@ pub mod theme;
 
 use crate::model::{Address, Backup, NetConfig, Preferences, Storage, ThemeMode};
 use crate::network::{
-    apply_config, create_default_backend, AdapterInfo, AdapterSnapshot, NetworkBackend,
+    apply_config, create_default_backend, AdapterInfo, AdapterSnapshot, LinkStatus, NetworkBackend,
 };
-use crate::platform::dwm::apply_titlebar_theme;
+use crate::platform::dwm::apply_winui_mica;
 use crate::platform::system::{is_startup_task_enabled, is_system_dark_mode, set_startup_task};
 use crate::platform::tray::TrayController;
 use crate::platform::{TrayEvent, TrayStatus};
 use crate::ui::quick_panel::{
     show_quick_panel_viewport, QuickPanelAction, QuickPanelState, TempIpMode,
 };
-use crate::ui::theme::{
-    configure_fonts, paint_quickip_logo, segmented_option, v1_panel, Palette,
+use crate::ui::theme::{configure_fonts, settings_card, winui_seg_btn, WinUiPalette};
+use egui::{
+    pos2, vec2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, ViewportCommand,
 };
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, ViewportCommand};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -40,6 +40,9 @@ enum WorkerMessage {
         result: Result<bool, String>,
         label: String,
     },
+    ControlDone {
+        result: Result<String, String>,
+    },
 }
 
 pub struct QuickIpApp {
@@ -56,7 +59,7 @@ pub struct QuickIpApp {
     selected_guid: String,
     snapshot: Option<AdapterSnapshot>,
 
-    // Profile Editor State (exact v1.1 Main.xaml)
+    // Profile Editor State (Proposal B: Dual-Pane WinUI 3 Efficiency Layout)
     selected_profile_idx: Option<usize>,
     is_builtin_dhcp: bool,
     draft: NetConfig,
@@ -65,7 +68,7 @@ pub struct QuickIpApp {
     status_text: String,
     status_is_error: bool,
 
-    // Modals & Tray Quick Panel
+    // Modals & Tray Flyout
     show_settings: bool,
     pending_confirm: Option<PendingConfirm>,
     quick_panel: QuickPanelState,
@@ -311,6 +314,30 @@ impl QuickIpApp {
         });
     }
 
+    fn trigger_adapter_control<F>(&mut self, ctx: &egui::Context, label: &str, f: F)
+    where
+        F: FnOnce(&dyn NetworkBackend, &AdapterInfo) -> Result<String, String> + Send + 'static,
+    {
+        if self.busy {
+            return;
+        }
+        let Some(adapter) = self.current_adapter().cloned() else {
+            self.set_status("请先选择目标网卡。", true);
+            return;
+        };
+        self.busy = true;
+        self.set_status(label, false);
+        let backend = Arc::clone(&self.backend);
+        let tx = self.worker_tx.clone();
+        let ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let res = f(backend.as_ref(), &adapter);
+            let _ = tx.send(WorkerMessage::ControlDone { result: res });
+            ctx.request_repaint();
+        });
+    }
+
     fn request_apply(
         &mut self,
         ctx: &egui::Context,
@@ -425,7 +452,7 @@ impl QuickIpApp {
                     self.busy = false;
                     match result {
                         Ok(true) => {
-                            let msg = format!("已应用：{label}");
+                            let msg = format!("已成功应用：{label}");
                             self.set_status(msg.clone(), false);
                             if self.prefs.notify {
                                 self.tray.notify("QuickIP", &msg, false);
@@ -433,7 +460,7 @@ impl QuickIpApp {
                             self.trigger_refresh(ctx);
                         }
                         Ok(false) => {
-                            self.set_status("目标配置与当前网卡一致，无需更改。", false);
+                            self.set_status("目标配置与当前网卡一致，无需写入。", false);
                         }
                         Err(e) => {
                             self.set_status(e.clone(), true);
@@ -443,6 +470,16 @@ impl QuickIpApp {
                             }
                             self.trigger_refresh(ctx);
                         }
+                    }
+                }
+                WorkerMessage::ControlDone { result } => {
+                    self.busy = false;
+                    match result {
+                        Ok(msg) => {
+                            self.set_status(msg, false);
+                            self.trigger_refresh(ctx);
+                        }
+                        Err(e) => self.set_status(e, true),
                     }
                 }
             }
@@ -482,6 +519,11 @@ impl QuickIpApp {
 }
 
 impl eframe::App for QuickIpApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Transparent clear so Windows 11 native Mica composites cleanly behind the window
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.start_hidden_in_tray && !self.applied_initial_hide {
             self.applied_initial_hide = true;
@@ -503,41 +545,39 @@ impl eframe::App for QuickIpApp {
         let dark = self.resolve_dark();
         if self.last_dark != Some(dark) {
             self.last_dark = Some(dark);
-            apply_titlebar_theme(frame, dark);
+            apply_winui_mica(frame, dark);
         }
 
-        let palette = Palette::new(dark);
+        let palette = WinUiPalette::new(dark);
         palette.apply_to_egui(ctx);
 
-        // 1. Top Header Bar (exact v1.1 Main.xaml)
-        egui::TopBottomPanel::top("v1_top_bar")
-            .exact_height(64.0)
+        // Paint subtle Mica veil across background
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(ctx.screen_rect(), 0.0, palette.mica_veil);
+
+        // 1. Top Compact Adapter Header (Proposal B)
+        egui::TopBottomPanel::top("winui_b_header")
+            .exact_height(54.0)
             .frame(
                 Frame::new()
-                    .fill(palette.surface)
-                    .stroke(Stroke::new(1.0_f32, palette.line))
-                    .inner_margin(Margin::symmetric(20, 0)),
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0_f32, palette.divider))
+                    .inner_margin(Margin::symmetric(18, 0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    paint_quickip_logo(ui, &palette, 32.0);
-                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new("QuickIP")
-                            .size(22.0)
-                            .strong()
-                            .color(palette.ink),
+                        RichText::new("目标网卡")
+                            .size(13.0)
+                            .color(palette.text_secondary),
                     );
-                    ui.add_space(28.0);
-
-                    ui.label(RichText::new("目标网卡").size(13.5).color(palette.muted));
                     let selected_label = self
                         .current_adapter()
                         .map(AdapterInfo::display_label)
                         .unwrap_or_else(|| "未检测到可用网卡".to_string());
-                    egui::ComboBox::from_id_salt("v1_cards_combo")
+                    egui::ComboBox::from_id_salt("winui_b_adapter_combo")
                         .selected_text(selected_label)
-                        .width(260.0)
+                        .width(300.0)
                         .show_ui(ui, |ui| {
                             let list = self.adapters.clone();
                             for card in list {
@@ -553,17 +593,32 @@ impl eframe::App for QuickIpApp {
                         });
 
                     if let Some(snap) = &self.snapshot {
-                        let (bg, fg, text) = if snap.connected {
-                            (palette.online_fill, palette.online, "已连接")
+                        let speed = snap
+                            .adapter
+                            .as_ref()
+                            .map(AdapterInfo::format_speed)
+                            .unwrap_or_else(|| "—".into());
+                        let (bg, fg, label) = if snap.duplicate {
+                            (palette.danger_bg, palette.danger, "● IP 冲突".to_string())
+                        } else if snap.connected {
+                            (
+                                palette.success_bg,
+                                palette.success,
+                                format!("● 已连接 · {speed}"),
+                            )
                         } else {
-                            (palette.panel_fill, palette.muted, "未连接")
+                            (
+                                palette.subtle_bg,
+                                palette.text_secondary,
+                                "● 未连接".to_string(),
+                            )
                         };
                         Frame::new()
                             .fill(bg)
                             .corner_radius(CornerRadius::same(12))
                             .inner_margin(Margin::symmetric(10, 4))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(text).size(12.0).color(fg));
+                                ui.label(RichText::new(label).size(12.0).color(fg));
                             });
                     }
 
@@ -572,20 +627,19 @@ impl eframe::App for QuickIpApp {
                             self.show_settings = true;
                         }
                         if ui
-                            .button(if dark { "浅色" } else { "深色" })
-                            .on_hover_text("切换浅色 / 深色主题")
+                            .add_enabled(!self.busy, egui::Button::new("刷 DNS"))
+                            .on_hover_text("刷新 Windows DNS 解析缓存 (ipconfig /flushdns)")
                             .clicked()
                         {
-                            self.prefs.theme = if dark {
-                                ThemeMode::Light
-                            } else {
-                                ThemeMode::Dark
-                            };
-                            self.save_preferences();
+                            self.trigger_adapter_control(
+                                ctx,
+                                "正在刷新 DNS 缓存…",
+                                |b, _| b.flush_dns(),
+                            );
                         }
                         if ui
                             .add_enabled(!self.busy, egui::Button::new("刷新"))
-                            .on_hover_text("重新读取网卡和当前配置")
+                            .on_hover_text("重新读取网卡状态与当前配置")
                             .clicked()
                         {
                             self.trigger_refresh(ctx);
@@ -594,27 +648,32 @@ impl eframe::App for QuickIpApp {
                 });
             });
 
-        // 2. Left Sidebar: Profiles List + Bottom "当前网卡" Summary (exact v1.1 Main.xaml)
-        egui::SidePanel::left("v1_sidebar")
-            .exact_width(268.0)
+        // 2. Left Sidebar (276px): Saved Profiles + Bottom "当前网卡详情" Inspector Card (Proposal B)
+        egui::SidePanel::left("winui_b_sidebar")
+            .exact_width(276.0)
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(palette.surface)
-                    .stroke(Stroke::new(1.0_f32, palette.line))
-                    .inner_margin(Margin::same(16)),
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0_f32, palette.divider))
+                    .inner_margin(Margin::same(14)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("网络方案")
-                            .size(16.0)
+                            .size(14.5)
                             .strong()
-                            .color(palette.ink),
+                            .color(palette.text),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .button(RichText::new("＋ 新建").color(palette.blue))
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("+ 新建").size(12.5).color(palette.accent),
+                                )
+                                .min_size(vec2(56.0, 28.0)),
+                            )
                             .clicked()
                         {
                             self.load_into_editor(
@@ -632,21 +691,27 @@ impl eframe::App for QuickIpApp {
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
-                // Reserve bottom height for "当前网卡" box
-                let list_h = (ui.available_height() - 190.0).max(160.0);
+                // Profile list (WinUI 3 NavigationView style with 3px left accent pill)
+                let list_h = (ui.available_height() - 210.0).max(150.0);
                 egui::ScrollArea::vertical()
-                    .id_salt("v1_profiles_scroll")
+                    .id_salt("winui_b_profiles_scroll")
                     .max_height(list_h)
                     .show(ui, |ui| {
                         let dhcp_cfg = NetConfig::builtin_dhcp();
-                        if profile_list_tile(
+                        let dhcp_active = self
+                            .snapshot
+                            .as_ref()
+                            .map(|s| dhcp_cfg.matches_full(&s.settings))
+                            .unwrap_or(false);
+                        if winui_profile_item(
                             ui,
                             &palette,
-                            "自动获取",
-                            "IPv4 和 DNS 自动获取",
+                            "自动获取 (DHCP)",
+                            "IPv4 与 DNS 均自动获取",
                             self.is_builtin_dhcp,
+                            dhcp_active,
                         ) {
                             self.load_into_editor(&dhcp_cfg, None, true);
                         }
@@ -661,11 +726,18 @@ impl eframe::App for QuickIpApp {
                                     .iter()
                                     .map(Address::cidr)
                                     .collect::<Vec<_>>()
-                                    .join("、")
+                                    .join(" · ")
                             };
                             let selected =
                                 !self.is_builtin_dhcp && self.selected_profile_idx == Some(idx);
-                            if profile_list_tile(ui, &palette, &prof.name, &detail, selected) {
+                            let active = self
+                                .snapshot
+                                .as_ref()
+                                .map(|s| prof.matches_full(&s.settings))
+                                .unwrap_or(false);
+                            if winui_profile_item(
+                                ui, &palette, &prof.name, &detail, selected, active,
+                            ) {
                                 self.load_into_editor(prof, Some(idx), false);
                             }
                             ui.add_space(3.0);
@@ -674,53 +746,182 @@ impl eframe::App for QuickIpApp {
 
                 ui.add_space(10.0);
 
-                // Bottom "当前网卡" info box (PanelFill)
+                // Bottom "当前网卡详情" WinUI 3 Card (Proposal B highlight!)
                 Frame::new()
-                    .fill(palette.panel_fill)
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(14))
+                    .fill(palette.card_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.stroke))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("当前网卡")
-                                .size(14.0)
-                                .strong()
-                                .color(palette.ink),
-                        );
-                        ui.add_space(6.0);
-                        if let Some(snap) = &self.snapshot {
-                            let text = snap.settings.describe(false);
+                        ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(text)
-                                    .size(12.5)
-                                    .color(palette.secondary),
+                                RichText::new("当前网卡详情")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(palette.text),
                             );
+                            if let Some(summary) =
+                                self.snapshot.as_ref().map(AdapterSnapshot::format_summary)
+                            {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("复制摘要")
+                                                        .size(11.5)
+                                                        .color(palette.accent),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx.copy_text(summary);
+                                            self.set_status("已复制整份网卡配置摘要", false);
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                        ui.add_space(6.0);
+
+                        if let Some(snap) = &self.snapshot {
+                            let ips = snap.display_ipv4_list();
+                            let ip_str = if ips.is_empty() {
+                                "无".to_string()
+                            } else {
+                                ips.join(", ")
+                            };
+                            let gw_str = snap
+                                .live_gateways
+                                .first()
+                                .cloned()
+                                .or_else(|| {
+                                    if snap.settings.gateway.is_empty() {
+                                        None
+                                    } else {
+                                        Some(snap.settings.gateway.clone())
+                                    }
+                                })
+                                .unwrap_or_else(|| "无".into());
+                            let dns_str = if !snap.live_dns.is_empty() {
+                                snap.live_dns.join(", ")
+                            } else if !snap.settings.dns.is_empty() {
+                                snap.settings.dns.join(", ")
+                            } else {
+                                "自动获取".into()
+                            };
+                            let mac_str = snap
+                                .adapter
+                                .as_ref()
+                                .map(|a| a.mac_address.as_str())
+                                .unwrap_or("—");
+                            let mtu_str = snap
+                                .adapter
+                                .as_ref()
+                                .map(|a| format!("MTU {} · #{}", a.mtu, a.if_index))
+                                .unwrap_or_else(|| "—".into());
+
+                            ui.label(
+                                RichText::new(format!(
+                                    "IPv4: {ip_str}\n网关: {gw_str}\nDNS:  {dns_str}\nMAC:  {mac_str}\n链路: {mtu_str}"
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                            );
+
                             if !snap.warning.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(&snap.warning)
-                                        .size(11.5)
+                                        .size(11.0)
                                         .color(palette.danger),
                                 );
                             }
+
+                            ui.add_space(8.0);
+                            let is_disabled = snap
+                                .adapter
+                                .as_ref()
+                                .map(|a| a.status == LinkStatus::Disabled)
+                                .unwrap_or(false);
+                            ui.columns(3, |cols| {
+                                if cols[0]
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new(RichText::new("释放").size(11.5))
+                                            .min_size(vec2(cols[0].available_width(), 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.trigger_adapter_control(
+                                        ctx,
+                                        "正在释放 DHCP 租约…",
+                                        |b, a| b.dhcp_release(a),
+                                    );
+                                }
+                                if cols[1]
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new(RichText::new("续约").size(11.5))
+                                            .min_size(vec2(cols[1].available_width(), 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.trigger_adapter_control(
+                                        ctx,
+                                        "正在续约 DHCP 地址…",
+                                        |b, a| b.dhcp_renew(a),
+                                    );
+                                }
+                                if cols[2]
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new(
+                                            RichText::new(if is_disabled { "启用" } else { "禁用" })
+                                                .size(11.5),
+                                        )
+                                        .min_size(vec2(cols[2].available_width(), 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    let enable = is_disabled;
+                                    self.trigger_adapter_control(
+                                        ctx,
+                                        if enable { "正在启用网卡…" } else { "正在禁用网卡…" },
+                                        move |b, a| {
+                                            b.set_adapter_enabled(a, enable)?;
+                                            Ok(if enable {
+                                                format!("已启用网卡 {}", a.name)
+                                            } else {
+                                                format!("已禁用网卡 {}", a.name)
+                                            })
+                                        },
+                                    );
+                                }
+                            });
                         } else {
                             ui.label(
-                                RichText::new("正在读取网卡配置…")
-                                    .size(12.5)
-                                    .color(palette.muted),
+                                RichText::new("正在读取网卡信息…")
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
                             );
                         }
                     });
             });
 
-        // 3. Bottom Action Bar on Right Side (exact v1.1 Main.xaml)
-        egui::TopBottomPanel::bottom("v1_bottom_bar")
-            .exact_height(62.0)
+        // 3. Bottom Sticky Action Footer on Right Side (Proposal B)
+        egui::TopBottomPanel::bottom("winui_b_footer")
+            .exact_height(56.0)
             .frame(
                 Frame::new()
-                    .fill(palette.surface)
-                    .stroke(Stroke::new(1.0_f32, palette.line))
-                    .inner_margin(Margin::symmetric(22, 0)),
+                    .fill(palette.layer_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.divider))
+                    .inner_margin(Margin::symmetric(20, 0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -741,7 +942,7 @@ impl eframe::App for QuickIpApp {
                                 .color(if self.status_is_error {
                                     palette.danger
                                 } else {
-                                    palette.muted
+                                    palette.text_secondary
                                 }),
                         );
                     }
@@ -749,12 +950,12 @@ impl eframe::App for QuickIpApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let apply_btn = egui::Button::new(
                             RichText::new("应用配置")
-                                .size(14.0)
+                                .size(13.5)
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(palette.accent_text),
                         )
                         .fill(palette.accent)
-                        .min_size(egui::vec2(104.0, 38.0));
+                        .min_size(vec2(96.0, 32.0));
                         if ui
                             .add_enabled(!self.busy && self.snapshot.is_some(), apply_btn)
                             .clicked()
@@ -768,8 +969,7 @@ impl eframe::App for QuickIpApp {
                             && ui
                                 .add_enabled(
                                     !self.busy && self.snapshot.is_some(),
-                                    egui::Button::new("仅应用 DNS")
-                                        .min_size(egui::vec2(96.0, 38.0)),
+                                    egui::Button::new("仅应用 DNS").min_size(vec2(92.0, 32.0)),
                                 )
                                 .clicked()
                         {
@@ -781,52 +981,31 @@ impl eframe::App for QuickIpApp {
                 });
             });
 
-        // 4. Main Right Editor Canvas (exact v1.1 Main.xaml)
+        // 4. Right Main Editor Layer (WinUI 3 SettingsCards over Mica)
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(palette.canvas)
-                    .inner_margin(Margin::symmetric(22, 16)),
+                    .fill(palette.layer_bg)
+                    .inner_margin(Margin::symmetric(20, 16)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    // Row 1: Profile Name + Delete + Save
+                    // Profile Name Bar
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("方案名称").size(14.0).color(palette.ink));
+                        ui.label(
+                            RichText::new("方案名称")
+                                .size(13.0)
+                                .color(palette.text_secondary),
+                        );
                         ui.add_enabled_ui(!self.is_builtin_dhcp, |ui| {
-                            let w = (ui.available_width() - 175.0).max(160.0);
+                            let w = (ui.available_width() - 168.0).max(160.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.draft.name)
-                                    .hint_text("例如  产线 A · PLC 和相机")
+                                    .hint_text("例如：产线 A · PLC 与相机")
                                     .desired_width(w),
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !self.is_builtin_dhcp
-                                && ui
-                                    .add_enabled(
-                                        !self.busy,
-                                        egui::Button::new(
-                                            RichText::new("保存方案").color(palette.blue),
-                                        ),
-                                    )
-                                    .clicked()
-                            {
-                                if self.draft.name.trim().is_empty() {
-                                    self.set_status("请先填写方案名称。", true);
-                                } else if let Ok(cfg) = self.build_validated_draft(false) {
-                                    if let Some(idx) = self.selected_profile_idx {
-                                        if idx < self.profiles.len() {
-                                            self.profiles[idx] = cfg.clone();
-                                        }
-                                    } else {
-                                        self.profiles.push(cfg.clone());
-                                        self.selected_profile_idx = Some(self.profiles.len() - 1);
-                                    }
-                                    self.save_profiles();
-                                    self.set_status(format!("已保存方案「{}」", cfg.name), false);
-                                }
-                            }
                             if !self.is_builtin_dhcp
                                 && self.selected_profile_idx.is_some()
                                 && ui
@@ -850,31 +1029,52 @@ impl eframe::App for QuickIpApp {
                                     }
                                 }
                             }
+                            if !self.is_builtin_dhcp
+                                && ui
+                                    .add_enabled(!self.busy, egui::Button::new("保存方案"))
+                                    .clicked()
+                            {
+                                if self.draft.name.trim().is_empty() {
+                                    self.set_status("请先填写方案名称。", true);
+                                } else if let Ok(cfg) = self.build_validated_draft(false) {
+                                    if let Some(idx) = self.selected_profile_idx {
+                                        if idx < self.profiles.len() {
+                                            self.profiles[idx] = cfg.clone();
+                                        }
+                                    } else {
+                                        self.profiles.push(cfg.clone());
+                                        self.selected_profile_idx = Some(self.profiles.len() - 1);
+                                    }
+                                    self.save_profiles();
+                                    self.set_status(format!("已保存方案「{}」", cfg.name), false);
+                                }
+                            }
                         });
                     });
 
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
 
-                    // Panel 1: IPv4 Addresses
-                    v1_panel(ui, &palette, |ui| {
+                    // Card 1: IPv4 SettingsCard
+                    settings_card(ui, &palette, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("IPv4 地址")
-                                    .size(16.0)
+                                    .size(15.0)
                                     .strong()
-                                    .color(palette.ink),
+                                    .color(palette.text),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_enabled_ui(!self.is_builtin_dhcp, |ui| {
                                         Frame::new()
-                                            .fill(palette.panel_fill)
-                                            .corner_radius(CornerRadius::same(7))
-                                            .inner_margin(Margin::same(3))
+                                            .fill(palette.subtle_bg)
+                                            .stroke(Stroke::new(1.0_f32, palette.stroke))
+                                            .corner_radius(CornerRadius::same(5))
+                                            .inner_margin(Margin::same(2))
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
-                                                    if segmented_option(
+                                                    if winui_seg_btn(
                                                         ui,
                                                         &palette,
                                                         !self.draft.dhcp,
@@ -887,7 +1087,7 @@ impl eframe::App for QuickIpApp {
                                                             );
                                                         }
                                                     }
-                                                    if segmented_option(
+                                                    if winui_seg_btn(
                                                         ui,
                                                         &palette,
                                                         self.draft.dhcp,
@@ -906,23 +1106,26 @@ impl eframe::App for QuickIpApp {
 
                         if self.draft.dhcp {
                             ui.label(
-                                RichText::new("应用后，Windows 将通过 DHCP 获取地址和默认网关。")
+                                RichText::new("应用后，Windows 将通过 DHCP 自动获取 IPv4 地址与默认网关。")
                                     .size(13.0)
-                                    .color(palette.muted),
+                                    .color(palette.text_secondary),
                             );
                         } else {
-                            let col_w = ((ui.available_width() - 48.0) / 2.0).max(140.0);
+                            let mask_w = 165.0;
+                            let ip_w = (ui.available_width() - mask_w - 50.0).max(160.0);
                             ui.horizontal(|ui| {
                                 ui.add_sized(
-                                    [col_w, 18.0],
+                                    [ip_w, 18.0],
                                     egui::Label::new(
-                                        RichText::new("IP 地址").size(12.5).color(palette.muted),
+                                        RichText::new("IPv4 地址")
+                                            .size(12.0)
+                                            .color(palette.text_secondary),
                                     ),
                                 );
                                 ui.label(
-                                    RichText::new("子网掩码或前缀长度")
-                                        .size(12.5)
-                                        .color(palette.muted),
+                                    RichText::new("子网掩码或前缀")
+                                        .size(12.0)
+                                        .color(palette.text_secondary),
                                 );
                             });
                             ui.add_space(4.0);
@@ -933,15 +1136,21 @@ impl eframe::App for QuickIpApp {
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut row.ip)
+                                            .font(egui::TextStyle::Monospace)
                                             .hint_text("192.168.10.100")
-                                            .desired_width(col_w),
+                                            .desired_width(ip_w),
                                     );
                                     ui.add(
                                         egui::TextEdit::singleline(&mut row.mask)
+                                            .font(egui::TextStyle::Monospace)
                                             .hint_text("255.255.255.0 或 /24")
-                                            .desired_width(col_w),
+                                            .desired_width(mask_w),
                                     );
-                                    if count > 1 && ui.button("✕").clicked() {
+                                    if count > 1
+                                        && ui
+                                            .button(RichText::new("✕").color(palette.danger))
+                                            .clicked()
+                                    {
                                         remove_idx = Some(i);
                                     }
                                 });
@@ -955,10 +1164,11 @@ impl eframe::App for QuickIpApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("＋ 添加 IP 地址").color(palette.blue),
+                                        RichText::new("+ 添加 IP 地址")
+                                            .size(12.5)
+                                            .color(palette.accent),
                                     )
-                                    .fill(palette.active)
-                                    .stroke(Stroke::new(1.0_f32, palette.line)),
+                                    .min_size(vec2(0.0, 28.0)),
                                 )
                                 .clicked()
                             {
@@ -972,40 +1182,50 @@ impl eframe::App for QuickIpApp {
                             ui.add_space(10.0);
 
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("默认网关").size(13.5).color(palette.ink));
-                                let gw_w = (ui.available_width() - 60.0).max(160.0);
+                                ui.label(
+                                    RichText::new("默认网关")
+                                        .size(13.0)
+                                        .color(palette.text_secondary),
+                                );
+                                let gw_w = (ui.available_width() - 56.0).max(160.0);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.draft.gateway)
-                                        .hint_text("192.168.10.1")
+                                        .font(egui::TextStyle::Monospace)
+                                        .hint_text("直连设备可留空，如 192.168.10.1")
                                         .desired_width(gw_w),
                                 );
-                                ui.label(RichText::new("可留空").size(12.5).color(palette.muted));
+                                ui.label(
+                                    RichText::new("可留空")
+                                        .size(12.0)
+                                        .color(palette.text_tertiary),
+                                );
                             });
                         }
                     });
 
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
 
-                    // Panel 2: DNS Servers
-                    v1_panel(ui, &palette, |ui| {
+                    // Card 2: DNS SettingsCard
+                    settings_card(ui, &palette, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("DNS 服务器")
-                                    .size(16.0)
+                                    .size(15.0)
                                     .strong()
-                                    .color(palette.ink),
+                                    .color(palette.text),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_enabled_ui(!self.is_builtin_dhcp, |ui| {
                                         Frame::new()
-                                            .fill(palette.panel_fill)
-                                            .corner_radius(CornerRadius::same(7))
-                                            .inner_margin(Margin::same(3))
+                                            .fill(palette.subtle_bg)
+                                            .stroke(Stroke::new(1.0_f32, palette.stroke))
+                                            .corner_radius(CornerRadius::same(5))
+                                            .inner_margin(Margin::same(2))
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
-                                                    if segmented_option(
+                                                    if winui_seg_btn(
                                                         ui,
                                                         &palette,
                                                         self.manual_dns,
@@ -1013,7 +1233,7 @@ impl eframe::App for QuickIpApp {
                                                     ) {
                                                         self.manual_dns = true;
                                                     }
-                                                    if segmented_option(
+                                                    if winui_seg_btn(
                                                         ui,
                                                         &palette,
                                                         !self.manual_dns,
@@ -1028,25 +1248,32 @@ impl eframe::App for QuickIpApp {
                             );
                         });
 
+                        ui.add_space(10.0);
                         if self.manual_dns && !self.is_builtin_dhcp {
-                            ui.add_space(10.0);
                             ui.label(
                                 RichText::new("按优先级填写 IPv4 地址，多个地址用逗号分隔")
-                                    .size(12.5)
-                                    .color(palette.muted),
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
                             );
                             ui.add_space(4.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.dns_input)
+                                    .font(egui::TextStyle::Monospace)
                                     .hint_text("223.5.5.5, 114.114.114.114")
                                     .desired_width(f32::INFINITY),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("DNS 将由当前网络自动分配。")
+                                    .size(13.0)
+                                    .color(palette.text_secondary),
                             );
                         }
                     });
                 });
             });
 
-        // 5. Settings Modal Overlay (exact v1.1 Preferences dialog: System/Light/Dark + 4 checkboxes)
+        // 5. WinUI 3 Settings Dialog (Theme + 4 Checkboxes, no extra sliders!)
         if self.show_settings {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.show_settings = false;
@@ -1055,22 +1282,22 @@ impl eframe::App for QuickIpApp {
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(392.0)
-                .max_width(392.0)
+                .default_width(400.0)
+                .max_width(400.0)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .frame(
                     Frame::new()
-                        .fill(palette.surface)
-                        .stroke(Stroke::new(1.0_f32, palette.line))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::same(24)),
+                        .fill(palette.card_solid)
+                        .stroke(Stroke::new(1.0_f32, palette.stroke_strong))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(22)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("设置").size(20.0).strong().color(palette.ink));
+                        ui.label(RichText::new("设置").size(18.0).strong().color(palette.text));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .button(RichText::new("完成").color(palette.blue))
+                                .button(RichText::new("完成").color(palette.accent))
                                 .clicked()
                             {
                                 self.show_settings = false;
@@ -1078,14 +1305,25 @@ impl eframe::App for QuickIpApp {
                         });
                     });
 
-                    ui.add_space(16.0);
-                    ui.label(RichText::new("外观主题").size(14.0).color(palette.ink));
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new("应用主题")
+                            .size(13.5)
+                            .strong()
+                            .color(palette.text),
+                    );
+                    ui.label(
+                        RichText::new("跟随 Windows 11 深浅色外观、系统强调色与标准 Mica 材质")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
                     ui.add_space(8.0);
 
                     Frame::new()
-                        .fill(palette.panel_fill)
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::same(3))
+                        .fill(palette.subtle_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.stroke))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::same(2))
                         .show(ui, |ui| {
                             ui.columns(3, |cols| {
                                 for (i, mode) in [
@@ -1096,7 +1334,7 @@ impl eframe::App for QuickIpApp {
                                 .into_iter()
                                 .enumerate()
                                 {
-                                    if segmented_option(
+                                    if winui_seg_btn(
                                         &mut cols[i],
                                         &palette,
                                         self.prefs.theme == mode,
@@ -1110,6 +1348,8 @@ impl eframe::App for QuickIpApp {
                         });
 
                     ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
 
                     let mut want_startup = self.startup_enabled;
                     if ui.checkbox(&mut want_startup, "开机自动启动").changed() {
@@ -1127,14 +1367,17 @@ impl eframe::App for QuickIpApp {
                         ui.label(RichText::new(err).size(11.5).color(palette.danger));
                     }
 
-                    if ui.checkbox(&mut self.prefs.ask_before, "切换前确认").changed() {
-                        self.save_preferences();
-                    }
-                    if ui.checkbox(&mut self.prefs.notify, "切换结果通知").changed() {
+                    if ui.checkbox(&mut self.prefs.ask_before, "切换配置前确认").changed() {
                         self.save_preferences();
                     }
                     if ui
-                        .checkbox(&mut self.prefs.remember, "记住上次选择的网卡")
+                        .checkbox(&mut self.prefs.notify, "切换完成后发送托盘通知")
+                        .changed()
+                    {
+                        self.save_preferences();
+                    }
+                    if ui
+                        .checkbox(&mut self.prefs.remember, "记住上次选择的目标网卡")
                         .changed()
                     {
                         self.save_preferences();
@@ -1142,16 +1385,11 @@ impl eframe::App for QuickIpApp {
 
                     ui.add_space(10.0);
                     ui.separator();
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     ui.label(
-                        RichText::new("关闭或最小化窗口后，将继续在托盘运行。")
+                        RichText::new("关闭窗口后将继续在系统托盘运行；右键托盘图标可退出程序。")
                             .size(12.0)
-                            .color(palette.muted),
-                    );
-                    ui.label(
-                        RichText::new("如需退出，请右键点击托盘图标，选择「退出」。")
-                            .size(12.0)
-                            .color(palette.muted),
+                            .color(palette.text_secondary),
                     );
                 });
         }
@@ -1163,11 +1401,16 @@ impl eframe::App for QuickIpApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("即将写入以下配置：").color(palette.muted));
+                    ui.label(
+                        RichText::new("即将写入以下配置：")
+                            .size(12.5)
+                            .color(palette.text_secondary),
+                    );
                     ui.add_space(6.0);
                     Frame::new()
-                        .fill(palette.panel_fill)
-                        .corner_radius(CornerRadius::same(8))
+                        .fill(palette.subtle_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.stroke))
+                        .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
                             ui.label(RichText::new(&confirm.summary).monospace());
@@ -1177,7 +1420,9 @@ impl eframe::App for QuickIpApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("确认写入").color(Color32::WHITE).strong(),
+                                    RichText::new("确认写入")
+                                        .color(palette.accent_text)
+                                        .strong(),
                                 )
                                 .fill(palette.accent),
                             )
@@ -1195,7 +1440,7 @@ impl eframe::App for QuickIpApp {
                 });
         }
 
-        // 7. Tray Quick Panel Viewport
+        // 7. WinUI 3 Tray Flyout Viewport
         let has_backup = self.has_backup_for_current();
         if let Some(qact) = show_quick_panel_viewport(
             ctx,
@@ -1262,33 +1507,70 @@ impl eframe::App for QuickIpApp {
     }
 }
 
-fn profile_list_tile(
+/// WinUI 3 NavigationView-style profile row with 3px left accent pill indicator when selected.
+fn winui_profile_item(
     ui: &mut egui::Ui,
-    palette: &Palette,
+    palette: &WinUiPalette,
     title: &str,
     detail: &str,
     selected: bool,
+    active: bool,
 ) -> bool {
     let fill = if selected {
-        palette.active
+        palette.subtle_hover
     } else {
         Color32::TRANSPARENT
     };
     let resp = Frame::new()
         .fill(fill)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 9))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin {
+            left: 12,
+            right: 10,
+            top: 8,
+            bottom: 8,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(13.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                if active {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        Frame::new()
+                            .fill(palette.success_bg)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("生效").size(10.5).color(palette.success));
+                            });
+                    });
+                }
+            });
             ui.label(
-                RichText::new(title)
-                    .size(14.0)
-                    .strong()
-                    .color(if selected { palette.blue } else { palette.ink }),
+                RichText::new(detail)
+                    .monospace()
+                    .size(11.5)
+                    .color(palette.text_secondary),
             );
-            ui.label(RichText::new(detail).size(12.0).color(palette.muted));
         })
-        .response
-        .interact(Sense::click());
-    resp.clicked()
+        .response;
+
+    if selected {
+        let r = resp.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                pos2(r.left() + 1.0, r.top() + 9.0),
+                pos2(r.left() + 4.0, r.bottom() - 9.0),
+            ),
+            2.0,
+            palette.accent,
+        );
+    }
+
+    resp.interact(Sense::click()).clicked()
 }
