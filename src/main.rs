@@ -18,16 +18,14 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("QuickIP v2.0")
-            .with_inner_size([1080.0, 700.0])
-            .with_min_inner_size([860.0, 560.0])
-            .with_decorations(false)
-            .with_transparent(true),
+            .with_title("QuickIP")
+            .with_inner_size([920.0, 650.0])
+            .with_min_inner_size([800.0, 560.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "QuickIP v2.0",
+        "QuickIP",
         native_options,
         Box::new(move |cc| Ok(Box::new(QuickIpApp::new(cc, start_in_tray)))),
     )
