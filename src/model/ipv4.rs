@@ -87,6 +87,26 @@ pub fn same_subnet(ip1: u32, ip2: u32, mask: u32) -> bool {
     (ip1 & mask) == (ip2 & mask)
 }
 
+/// Parses a `/24` CIDR subnet (or bare IPv4 address assumed `/24`) and returns `(network_base_u32, "a.b.c.0/24")`.
+pub fn parse_cidr_24_base(input: &str) -> Result<(u32, String), String> {
+    let trimmed = input.trim();
+    let ip_str = if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        if prefix_part.trim() != "24" {
+            return Err("目前仅支持 /24 网段快扫（例如 192.168.10.0/24）。".to_string());
+        }
+        ip_part.trim()
+    } else {
+        trimmed
+    };
+    let ip = parse_number(ip_str, "网段")?;
+    let first = ip >> 24;
+    if first == 0 || first >= 224 || first == 127 {
+        return Err(format!("网段不可用：{input}"));
+    }
+    let base = ip & 0xFFFF_FF00;
+    Ok((base, format!("{}/24", format_u32(base))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +132,24 @@ mod tests {
         assert!(parse_usable("127.0.0.1", "IP 地址").is_err());
         assert!(parse_usable("127.0.0.1", "DNS").is_ok());
         assert!(parse_usable("192.168.01.1", "IP 地址").is_err());
+    }
+
+    #[test]
+    fn test_parse_cidr_24_base() {
+        let (base, label) = parse_cidr_24_base("192.168.10.0/24").unwrap();
+        assert_eq!(label, "192.168.10.0/24");
+        assert_eq!(format_u32(base), "192.168.10.0");
+
+        let (base2, label2) = parse_cidr_24_base(" 192.168.10.100/24 ").unwrap();
+        assert_eq!(label2, "192.168.10.0/24");
+        assert_eq!(base2, base);
+
+        let (base3, label3) = parse_cidr_24_base("10.0.5.42").unwrap();
+        assert_eq!(label3, "10.0.5.0/24");
+        assert_eq!(format_u32(base3), "10.0.5.0");
+
+        assert!(parse_cidr_24_base("192.168.10.0/16").is_err());
+        assert!(parse_cidr_24_base("127.0.0.0/24").is_err());
+        assert!(parse_cidr_24_base("not-an-ip").is_err());
     }
 }

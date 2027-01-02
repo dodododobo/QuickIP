@@ -1,16 +1,22 @@
+pub mod diagnostics_modal;
 pub mod quick_panel;
 pub mod theme;
 
-use crate::model::{Address, Backup, NetConfig, Preferences, Storage, ThemeMode};
+use crate::model::{ipv4, Address, Backup, NetConfig, Preferences, Storage, ThemeMode};
 use crate::network::{
-    apply_config, create_default_backend, AdapterInfo, AdapterSnapshot, LinkStatus, NetworkBackend,
+    apply_config, create_default_backend, AdapterInfo, AdapterSnapshot, ArpEntry, LinkStatus,
+    NetworkBackend, PingSummary, ScanResult,
 };
 use crate::platform::dwm::apply_winui_mica;
 use crate::platform::system::{
-    is_startup_task_enabled, is_system_dark_mode, set_startup_task, NetworkChangeWatcher,
+    is_startup_task_enabled, is_system_dark_mode, pick_json_open_file, pick_json_save_file,
+    set_startup_task, NetworkChangeWatcher,
 };
 use crate::platform::tray::TrayController;
 use crate::platform::{TrayEvent, TrayStatus};
+use crate::ui::diagnostics_modal::{
+    show_diagnostics_modal, DiagnosticsAction, DiagnosticsState, DiagnosticsTab,
+};
 use crate::ui::quick_panel::{
     show_quick_panel_viewport, QuickPanelAction, QuickPanelState, TempIpMode,
 };
@@ -31,6 +37,7 @@ struct PendingConfirm {
     summary: String,
     target: NetConfig,
     dns_only: bool,
+    mismatch_warning: Option<String>,
 }
 
 enum WorkerMessage {
@@ -47,6 +54,11 @@ enum WorkerMessage {
     ControlDone {
         result: Result<String, String>,
     },
+    PingDone(Result<PingSummary, String>),
+    ArpDone(Result<Vec<ArpEntry>, String>),
+    ScanDone(Result<ScanResult, String>),
+    ImportDone(Option<Result<Vec<NetConfig>, String>>),
+    ExportDone(Option<Result<String, String>>),
 }
 
 pub struct QuickIpApp {
@@ -65,9 +77,11 @@ pub struct QuickIpApp {
     snapshot: Option<AdapterSnapshot>,
 
     // Profile Editor State (Proposal B: Dual-Pane WinUI 3 Efficiency Layout)
+    profile_search: String,
     selected_profile_idx: Option<usize>,
     is_builtin_dhcp: bool,
     draft: NetConfig,
+    editor_dirty: bool,
     manual_dns: bool,
     dns_input: String,
     status_text: String,
@@ -77,6 +91,8 @@ pub struct QuickIpApp {
     show_settings: bool,
     pending_confirm: Option<PendingConfirm>,
     quick_panel: QuickPanelState,
+    diagnostics: DiagnosticsState,
+    file_dialog_open: bool,
 
     busy: bool,
     exit_pending: bool,
@@ -136,6 +152,7 @@ impl QuickIpApp {
             adapters: Vec::new(),
             selected_guid,
             snapshot: None,
+            profile_search: String::new(),
             selected_profile_idx: None,
             is_builtin_dhcp: false,
             draft: NetConfig {
@@ -144,7 +161,9 @@ impl QuickIpApp {
                 addresses: vec![Address::new("", "255.255.255.0")],
                 gateway: String::new(),
                 dns: Vec::new(),
+                ..Default::default()
             },
+            editor_dirty: false,
             manual_dns: false,
             dns_input: String::new(),
             status_text: String::new(),
@@ -152,6 +171,8 @@ impl QuickIpApp {
             show_settings: false,
             pending_confirm: None,
             quick_panel: QuickPanelState::default(),
+            diagnostics: DiagnosticsState::default(),
+            file_dialog_open: false,
             busy: false,
             exit_pending: false,
             startup_enabled,
@@ -201,6 +222,7 @@ impl QuickIpApp {
         }
         self.manual_dns = !self.draft.dns.is_empty();
         self.dns_input = self.draft.dns.join(", ");
+        self.editor_dirty = false;
     }
 
     fn build_validated_draft(&mut self, dns_only: bool) -> Result<NetConfig, String> {
@@ -361,21 +383,224 @@ impl QuickIpApp {
             self.set_status("请先选择目标网卡。", true);
             return;
         };
-        if !bypass_confirm && self.prefs.ask_before {
+        let mismatch = target.is_bound_mismatch(&adapter.guid);
+        if mismatch || (!bypass_confirm && self.prefs.ask_before) {
             let title = if dns_only {
                 format!("确认仅应用 DNS 到「{}」", adapter.name)
             } else {
                 format!("确认应用配置到「{}」", adapter.name)
+            };
+            let mismatch_warning = if mismatch {
+                Some(format!(
+                    "⚠ 此方案已绑定网卡「{}」，但当前选中的是「{}」。请确认是否仍要写入当前网卡！",
+                    target.bound_display_name(),
+                    adapter.name
+                ))
+            } else {
+                None
             };
             self.pending_confirm = Some(PendingConfirm {
                 title,
                 summary: target.describe(dns_only),
                 target,
                 dns_only,
+                mismatch_warning,
             });
+            if self.quick_panel.open {
+                self.quick_panel.open = false;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
             return;
         }
         self.execute_apply(ctx, adapter, target, dns_only);
+    }
+
+    fn load_from_current_adapter(&mut self) {
+        let Some(snap) = self.snapshot.clone() else {
+            self.set_status("尚未读取当前网卡状态，请先刷新。", true);
+            return;
+        };
+        if self.is_builtin_dhcp {
+            self.is_builtin_dhcp = false;
+            self.selected_profile_idx = None;
+            self.draft.name.clear();
+            self.draft.bound_adapter_guid.clear();
+            self.draft.bound_adapter_name.clear();
+        }
+        self.draft.dhcp = snap.settings.dhcp;
+        if snap.settings.dhcp {
+            self.draft.addresses = vec![Address::new("", "255.255.255.0")];
+            self.draft.gateway.clear();
+        } else {
+            self.draft.addresses = if snap.settings.addresses.is_empty() {
+                if snap.live_ipv4.is_empty() {
+                    vec![Address::new("", "255.255.255.0")]
+                } else {
+                    snap.live_ipv4.clone()
+                }
+            } else {
+                snap.settings.addresses.clone()
+            };
+            self.draft.gateway = if !snap.settings.gateway.is_empty() {
+                snap.settings.gateway.clone()
+            } else {
+                snap.live_gateways.first().cloned().unwrap_or_default()
+            };
+        }
+        let dns = if !snap.settings.dns.is_empty() {
+            snap.settings.dns.clone()
+        } else {
+            snap.live_dns.clone()
+        };
+        self.draft.dns = dns.clone();
+        self.manual_dns = !dns.is_empty();
+        self.dns_input = dns.join(", ");
+        self.editor_dirty = true;
+        self.set_status("已从当前网卡载入配置，修改后点击「保存方案」即可保存。", false);
+    }
+
+    fn open_diagnostics(&mut self, ctx: &egui::Context) {
+        self.diagnostics.open = true;
+        if self.diagnostics.scan_subnet.trim().is_empty() {
+            if let Some(snap) = &self.snapshot {
+                let candidate = snap
+                    .live_ipv4
+                    .first()
+                    .or_else(|| snap.settings.addresses.first())
+                    .map(|a| a.ip.as_str())
+                    .or_else(|| snap.live_gateways.first().map(String::as_str));
+                if let Some(ip) = candidate {
+                    if let Ok((_, cidr)) = ipv4::parse_cidr_24_base(ip) {
+                        self.diagnostics.scan_subnet = cidr;
+                    }
+                }
+            }
+        }
+        if self.diagnostics.ping_target.trim().is_empty() {
+            if let Some(snap) = &self.snapshot {
+                if let Some(gw) = snap.live_gateways.first().cloned().or_else(|| {
+                    if snap.settings.gateway.trim().is_empty() {
+                        None
+                    } else {
+                        Some(snap.settings.gateway.trim().to_string())
+                    }
+                }) {
+                    self.diagnostics.ping_target = gw;
+                }
+            }
+        }
+        if self.diagnostics.arp_entries.is_empty() && !self.diagnostics.arp_busy {
+            self.trigger_arp_refresh(ctx);
+        }
+    }
+
+    fn trigger_ping(&mut self, ctx: &egui::Context, target: String, count: u32) {
+        if self.diagnostics.ping_busy {
+            return;
+        }
+        self.diagnostics.ping_busy = true;
+        self.diagnostics.ping_error = None;
+        let backend = Arc::clone(&self.backend);
+        let tx = self.worker_tx.clone();
+        let ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let res = backend.ping(&target, count, 1000);
+            let _ = tx.send(WorkerMessage::PingDone(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_arp_refresh(&mut self, ctx: &egui::Context) {
+        if self.diagnostics.arp_busy {
+            return;
+        }
+        self.diagnostics.arp_busy = true;
+        self.diagnostics.arp_error = None;
+        let backend = Arc::clone(&self.backend);
+        let adapters = self.adapters.clone();
+        let tx = self.worker_tx.clone();
+        let ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let res = backend.read_arp_table(&adapters);
+            let _ = tx.send(WorkerMessage::ArpDone(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_subnet_scan(&mut self, ctx: &egui::Context, subnet: String) {
+        if self.diagnostics.scan_busy {
+            return;
+        }
+        self.diagnostics.scan_busy = true;
+        self.diagnostics.scan_error = None;
+        let backend = Arc::clone(&self.backend);
+        let mut adapters = self.adapters.clone();
+        if let Some(pos) = adapters
+            .iter()
+            .position(|a| a.guid.eq_ignore_ascii_case(&self.selected_guid))
+        {
+            let active = adapters.remove(pos);
+            adapters.insert(0, active);
+        }
+        let (self_ips, gateways) = if let Some(snap) = &self.snapshot {
+            let ips: Vec<String> = snap.live_ipv4.iter().map(|a| a.ip.clone()).collect();
+            let mut gws = snap.live_gateways.clone();
+            if gws.is_empty() && !snap.settings.gateway.trim().is_empty() {
+                gws.push(snap.settings.gateway.trim().to_string());
+            }
+            (ips, gws)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let tx = self.worker_tx.clone();
+        let ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let res = backend.scan_subnet_24(&subnet, &adapters, &self_ips, &gateways);
+            let _ = tx.send(WorkerMessage::ScanDone(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_import_profiles(&mut self, ctx: &egui::Context) {
+        if self.file_dialog_open {
+            return;
+        }
+        self.file_dialog_open = true;
+        let storage = self.storage.clone();
+        let tx = self.worker_tx.clone();
+        let ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let outcome = pick_json_open_file().map(|path| storage.import_profiles_from(&path));
+            let _ = tx.send(WorkerMessage::ImportDone(outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_export_profiles(&mut self, ctx: &egui::Context) {
+        if self.file_dialog_open {
+            return;
+        }
+        self.file_dialog_open = true;
+        let storage = self.storage.clone();
+        let profiles = self.profiles.clone();
+        let tx = self.worker_tx.clone();
+        let ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let outcome = pick_json_save_file("quickip-profiles.json").map(|path| {
+                storage
+                    .export_profiles_to(&path, &profiles)
+                    .map(|()| path.display().to_string())
+            });
+            let _ = tx.send(WorkerMessage::ExportDone(outcome));
+            ctx.request_repaint();
+        });
     }
 
     fn execute_apply(
@@ -501,6 +726,85 @@ impl QuickIpApp {
                         self.tray.shutdown();
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                         return;
+                    }
+                }
+                WorkerMessage::PingDone(res) => {
+                    self.diagnostics.ping_busy = false;
+                    match res {
+                        Ok(summary) => {
+                            self.diagnostics.ping_result = Some(summary);
+                            self.diagnostics.ping_error = None;
+                        }
+                        Err(e) => {
+                            self.diagnostics.ping_error = Some(e);
+                        }
+                    }
+                }
+                WorkerMessage::ArpDone(res) => {
+                    self.diagnostics.arp_busy = false;
+                    match res {
+                        Ok(entries) => {
+                            self.diagnostics.arp_entries = entries;
+                            self.diagnostics.arp_error = None;
+                        }
+                        Err(e) => {
+                            self.diagnostics.arp_error = Some(e);
+                        }
+                    }
+                }
+                WorkerMessage::ScanDone(res) => {
+                    self.diagnostics.scan_busy = false;
+                    match res {
+                        Ok(result) => {
+                            self.diagnostics.scan_result = Some(result);
+                            self.diagnostics.scan_error = None;
+                        }
+                        Err(e) => {
+                            self.diagnostics.scan_error = Some(e);
+                        }
+                    }
+                }
+                WorkerMessage::ImportDone(outcome) => {
+                    self.file_dialog_open = false;
+                    match outcome {
+                        None => {}
+                        Some(Ok(imported)) => {
+                            let mut added = 0usize;
+                            let mut updated = 0usize;
+                            for prof in imported {
+                                let name = prof.name.trim().to_string();
+                                if let Some(existing) = self
+                                    .profiles
+                                    .iter_mut()
+                                    .find(|p| p.name.trim().eq_ignore_ascii_case(&name))
+                                {
+                                    *existing = prof;
+                                    updated += 1;
+                                } else {
+                                    self.profiles.push(prof);
+                                    added += 1;
+                                }
+                            }
+                            self.save_profiles();
+                            self.set_status(
+                                format!(
+                                    "已导入 {} 个方案（新增 {added} / 更新 {updated}）",
+                                    added + updated
+                                ),
+                                false,
+                            );
+                        }
+                        Some(Err(e)) => self.set_status(e, true),
+                    }
+                }
+                WorkerMessage::ExportDone(outcome) => {
+                    self.file_dialog_open = false;
+                    match outcome {
+                        None => {}
+                        Some(Ok(path)) => {
+                            self.set_status(format!("已导出方案至 {path}"), false);
+                        }
+                        Some(Err(e)) => self.set_status(e, true),
                     }
                 }
             }
@@ -651,6 +955,21 @@ impl eframe::App for QuickIpApp {
                             self.show_settings = true;
                         }
                         if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("诊断")
+                                        .size(13.0)
+                                        .color(palette.accent),
+                                )
+                                .stroke(Stroke::new(1.0_f32, palette.accent))
+                                .fill(palette.accent_soft),
+                            )
+                            .on_hover_text("打开现场诊断（快速 Ping / ARP 邻居表 / /24 网段快扫）")
+                            .clicked()
+                        {
+                            self.open_diagnostics(ctx);
+                        }
+                        if ui
                             .add_enabled(!self.busy, egui::Button::new("刷 DNS"))
                             .on_hover_text("刷新 Windows DNS 解析缓存 (ipconfig /flushdns)")
                             .clicked()
@@ -691,12 +1010,14 @@ impl eframe::App for QuickIpApp {
                             .color(palette.text),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().button_padding = vec2(6.0, 3.0);
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("+ 新建").size(12.5).color(palette.accent),
+                                    RichText::new("+ 新建").size(12.0).color(palette.accent),
                                 )
-                                .min_size(vec2(56.0, 28.0)),
+                                .min_size(vec2(0.0, 26.0)),
                             )
                             .clicked()
                         {
@@ -707,39 +1028,79 @@ impl eframe::App for QuickIpApp {
                                     addresses: vec![Address::new("", "255.255.255.0")],
                                     gateway: String::new(),
                                     dns: Vec::new(),
+                                    ..Default::default()
                                 },
                                 None,
                                 false,
                             );
                         }
+                        if ui
+                            .add_enabled(
+                                !self.file_dialog_open && !self.profiles.is_empty(),
+                                egui::Button::new(RichText::new("导出").size(12.0))
+                                    .min_size(vec2(0.0, 26.0)),
+                            )
+                            .on_hover_text("导出所有已保存方案为 JSON 文件")
+                            .clicked()
+                        {
+                            self.trigger_export_profiles(ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.file_dialog_open,
+                                egui::Button::new(RichText::new("导入").size(12.0))
+                                    .min_size(vec2(0.0, 26.0)),
+                            )
+                            .on_hover_text("从 JSON 文件导入并按名称合并网络方案")
+                            .clicked()
+                        {
+                            self.trigger_import_profiles(ctx);
+                        }
                     });
                 });
+
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.profile_search)
+                        .hint_text("搜索方案名 / IP / DNS…")
+                        .desired_width(f32::INFINITY),
+                );
 
                 ui.add_space(8.0);
 
                 // Profile list (WinUI 3 NavigationView style with 3px left accent pill)
-                let list_h = (ui.available_height() - 214.0).max(150.0);
+                let query = self.profile_search.trim().to_ascii_lowercase();
+                let list_h = (ui.available_height() - 242.0).max(130.0);
                 egui::ScrollArea::vertical()
                     .id_salt("winui_b_profiles_scroll")
                     .max_height(list_h)
                     .show(ui, |ui| {
-                        let dhcp_cfg = NetConfig::builtin_dhcp();
-                        let dhcp_active = self
-                            .snapshot
-                            .as_ref()
-                            .map(|s| dhcp_cfg.matches_full(&s.settings))
-                            .unwrap_or(false);
-                        if winui_profile_item(
-                            ui,
-                            &palette,
-                            "自动获取 (DHCP)",
-                            "IPv4 与 DNS 均自动获取",
-                            self.is_builtin_dhcp,
-                            dhcp_active,
-                        ) {
-                            self.load_into_editor(&dhcp_cfg, None, true);
+                        let mut shown = 0usize;
+                        let dhcp_matches = query.is_empty()
+                            || "自动获取 (dhcp)".contains(&query)
+                            || "dhcp".contains(&query)
+                            || "自动获取".contains(&query);
+                        if dhcp_matches {
+                            let dhcp_cfg = NetConfig::builtin_dhcp();
+                            let dhcp_active = self
+                                .snapshot
+                                .as_ref()
+                                .map(|s| dhcp_cfg.matches_full(&s.settings))
+                                .unwrap_or(false);
+                            if winui_profile_item(
+                                ui,
+                                &palette,
+                                "自动获取 (DHCP)",
+                                "IPv4 与 DNS 均自动获取",
+                                self.is_builtin_dhcp,
+                                dhcp_active,
+                                None,
+                            ) {
+                                self.load_into_editor(&dhcp_cfg, None, true);
+                            }
+                            ui.add_space(3.0);
+                            shown += 1;
                         }
-                        ui.add_space(3.0);
 
                         let list = self.profiles.clone();
                         for (idx, prof) in list.iter().enumerate() {
@@ -756,6 +1117,21 @@ impl eframe::App for QuickIpApp {
                                     .collect::<Vec<_>>()
                                     .join(" · ")
                             };
+                            if !query.is_empty() {
+                                let name_hit = prof.name.to_ascii_lowercase().contains(&query);
+                                let detail_hit = detail.to_ascii_lowercase().contains(&query);
+                                let dns_hit = prof
+                                    .dns
+                                    .iter()
+                                    .any(|d| d.to_ascii_lowercase().contains(&query));
+                                let bind_hit = prof
+                                    .bound_display_name()
+                                    .to_ascii_lowercase()
+                                    .contains(&query);
+                                if !name_hit && !detail_hit && !dns_hit && !bind_hit {
+                                    continue;
+                                }
+                            }
                             let selected =
                                 !self.is_builtin_dhcp && self.selected_profile_idx == Some(idx);
                             let active = self
@@ -763,12 +1139,33 @@ impl eframe::App for QuickIpApp {
                                 .as_ref()
                                 .map(|s| prof.matches_full(&s.settings))
                                 .unwrap_or(false);
+                            let bound_badge = if !prof.bound_adapter_guid.trim().is_empty() {
+                                Some(prof.bound_display_name())
+                            } else {
+                                None
+                            };
                             if winui_profile_item(
-                                ui, &palette, &prof.name, &detail, selected, active,
+                                ui,
+                                &palette,
+                                &prof.name,
+                                &detail,
+                                selected,
+                                active,
+                                bound_badge,
                             ) {
                                 self.load_into_editor(prof, Some(idx), false);
                             }
                             ui.add_space(3.0);
+                            shown += 1;
+                        }
+
+                        if shown == 0 {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("未找到匹配的网络方案。")
+                                    .size(12.0)
+                                    .color(palette.text_tertiary),
+                            );
                         }
                     });
 
@@ -1018,6 +1415,72 @@ impl eframe::App for QuickIpApp {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    // Mismatch warning banner when selected profile is bound to another adapter
+                    if !self.is_builtin_dhcp {
+                        let mismatch_info = self.current_adapter().and_then(|cur| {
+                            if self.draft.is_bound_mismatch(&cur.guid) {
+                                let bound_guid = self.draft.bound_adapter_guid.clone();
+                                let bound_name = self.draft.bound_display_name().to_string();
+                                let can_switch = self
+                                    .adapters
+                                    .iter()
+                                    .any(|a| a.guid.eq_ignore_ascii_case(&bound_guid));
+                                Some((bound_guid, bound_name, cur.name.clone(), can_switch))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((bound_guid, bound_name, cur_name, can_switch)) = mismatch_info {
+                            Frame::new()
+                                .fill(palette.warning_bg)
+                                .stroke(Stroke::new(1.0_f32, palette.warning))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "⚠ 此方案已绑定网卡「{bound_name}」，当前选中的是「{cur_name}」。"
+                                            ))
+                                            .size(12.5)
+                                            .color(palette.warning),
+                                        );
+                                        if can_switch {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(format!(
+                                                                    "切回 {bound_name}"
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(palette.warning),
+                                                            )
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                palette.warning,
+                                                            ))
+                                                            .fill(Color32::TRANSPARENT)
+                                                            .min_size(vec2(0.0, 26.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.selected_guid = bound_guid;
+                                                        self.save_preferences();
+                                                        self.trigger_refresh(ctx);
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
+                                });
+                            ui.add_space(10.0);
+                        }
+                    }
+
                     // Profile Name Bar
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1026,12 +1489,24 @@ impl eframe::App for QuickIpApp {
                                 .color(palette.text_secondary),
                         );
                         ui.add_enabled_ui(!self.is_builtin_dhcp, |ui| {
-                            let w = (ui.available_width() - 168.0).max(160.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.draft.name)
-                                    .hint_text("例如：产线 A · PLC 与相机")
-                                    .desired_width(w),
-                            );
+                            let reserve = if self.is_builtin_dhcp {
+                                8.0
+                            } else if self.selected_profile_idx.is_some() {
+                                278.0
+                            } else {
+                                214.0
+                            };
+                            let w = (ui.available_width() - reserve).max(120.0);
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.draft.name)
+                                        .hint_text("例如：产线 A · PLC 与相机")
+                                        .desired_width(w),
+                                )
+                                .changed()
+                            {
+                                self.editor_dirty = true;
+                            }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !self.is_builtin_dhcp
@@ -1049,6 +1524,7 @@ impl eframe::App for QuickIpApp {
                                     if idx < self.profiles.len() {
                                         let removed = self.profiles.remove(idx);
                                         self.selected_profile_idx = None;
+                                        self.editor_dirty = false;
                                         self.save_profiles();
                                         self.set_status(
                                             format!("已删除方案「{}」", removed.name),
@@ -1057,24 +1533,48 @@ impl eframe::App for QuickIpApp {
                                     }
                                 }
                             }
-                            if !self.is_builtin_dhcp
-                                && ui
-                                    .add_enabled(!self.busy, egui::Button::new("保存方案"))
-                                    .clicked()
-                            {
-                                if self.draft.name.trim().is_empty() {
-                                    self.set_status("请先填写方案名称。", true);
-                                } else if let Ok(cfg) = self.build_validated_draft(false) {
-                                    if let Some(idx) = self.selected_profile_idx {
-                                        if idx < self.profiles.len() {
-                                            self.profiles[idx] = cfg.clone();
+                            if !self.is_builtin_dhcp {
+                                let save_text = if self.editor_dirty {
+                                    RichText::new("● 保存方案")
+                                        .color(palette.accent)
+                                        .strong()
+                                } else {
+                                    RichText::new("保存方案").color(palette.text)
+                                };
+                                let save_btn = if self.editor_dirty {
+                                    egui::Button::new(save_text)
+                                        .stroke(Stroke::new(1.0_f32, palette.accent))
+                                        .fill(palette.accent_soft)
+                                } else {
+                                    egui::Button::new(save_text)
+                                };
+                                if ui.add_enabled(!self.busy, save_btn).clicked() {
+                                    if self.draft.name.trim().is_empty() {
+                                        self.set_status("请先填写方案名称。", true);
+                                    } else if let Ok(cfg) = self.build_validated_draft(false) {
+                                        if let Some(idx) = self.selected_profile_idx {
+                                            if idx < self.profiles.len() {
+                                                self.profiles[idx] = cfg.clone();
+                                            }
+                                        } else {
+                                            self.profiles.push(cfg.clone());
+                                            self.selected_profile_idx =
+                                                Some(self.profiles.len() - 1);
                                         }
-                                    } else {
-                                        self.profiles.push(cfg.clone());
-                                        self.selected_profile_idx = Some(self.profiles.len() - 1);
+                                        self.editor_dirty = false;
+                                        self.save_profiles();
+                                        self.set_status(format!("已保存方案「{}」", cfg.name), false);
                                     }
-                                    self.save_profiles();
-                                    self.set_status(format!("已保存方案「{}」", cfg.name), false);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.busy && self.snapshot.is_some(),
+                                        egui::Button::new("从当前载入"),
+                                    )
+                                    .on_hover_text("将当前网卡的 IPv4、网关与 DNS 载入编辑器（保留方案名与网卡绑定）")
+                                    .clicked()
+                                {
+                                    self.load_from_current_adapter();
                                 }
                             }
                         });
@@ -1108,7 +1608,10 @@ impl eframe::App for QuickIpApp {
                                                         !self.draft.dhcp,
                                                         "手动设置",
                                                     ) {
-                                                        self.draft.dhcp = false;
+                                                        if self.draft.dhcp {
+                                                            self.draft.dhcp = false;
+                                                            self.editor_dirty = true;
+                                                        }
                                                         if self.draft.addresses.is_empty() {
                                                             self.draft.addresses.push(
                                                                 Address::new("", "255.255.255.0"),
@@ -1121,7 +1624,10 @@ impl eframe::App for QuickIpApp {
                                                         self.draft.dhcp,
                                                         "自动获取 (DHCP)",
                                                     ) {
-                                                        self.draft.dhcp = true;
+                                                        if !self.draft.dhcp {
+                                                            self.draft.dhcp = true;
+                                                            self.editor_dirty = true;
+                                                        }
                                                     }
                                                 });
                                             });
@@ -1165,18 +1671,28 @@ impl eframe::App for QuickIpApp {
                             let count = self.draft.addresses.len();
                             for (i, row) in self.draft.addresses.iter_mut().enumerate() {
                                 ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut row.ip)
-                                            .font(egui::TextStyle::Monospace)
-                                            .hint_text("192.168.10.100")
-                                            .desired_width(ip_w),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut row.mask)
-                                            .font(egui::TextStyle::Monospace)
-                                            .hint_text("255.255.255.0 或 /24")
-                                            .desired_width(mask_w),
-                                    );
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut row.ip)
+                                                .font(egui::TextStyle::Monospace)
+                                                .hint_text("192.168.10.100")
+                                                .desired_width(ip_w),
+                                        )
+                                        .changed()
+                                    {
+                                        self.editor_dirty = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut row.mask)
+                                                .font(egui::TextStyle::Monospace)
+                                                .hint_text("255.255.255.0 或 /24")
+                                                .desired_width(mask_w),
+                                        )
+                                        .changed()
+                                    {
+                                        self.editor_dirty = true;
+                                    }
                                     if count > 1
                                         && ui
                                             .button(RichText::new("✕").color(palette.danger))
@@ -1189,6 +1705,7 @@ impl eframe::App for QuickIpApp {
                             }
                             if let Some(idx) = remove_idx {
                                 self.draft.addresses.remove(idx);
+                                self.editor_dirty = true;
                             }
 
                             ui.add_space(4.0);
@@ -1206,6 +1723,7 @@ impl eframe::App for QuickIpApp {
                                 self.draft
                                     .addresses
                                     .push(Address::new("", "255.255.255.0"));
+                                self.editor_dirty = true;
                             }
 
                             ui.add_space(10.0);
@@ -1219,12 +1737,17 @@ impl eframe::App for QuickIpApp {
                                         .color(palette.text_secondary),
                                 );
                                 let gw_w = (ui.available_width() - 56.0).max(160.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.draft.gateway)
-                                        .font(egui::TextStyle::Monospace)
-                                        .hint_text("直连设备可留空，如 192.168.10.1")
-                                        .desired_width(gw_w),
-                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.draft.gateway)
+                                            .font(egui::TextStyle::Monospace)
+                                            .hint_text("直连设备可留空，如 192.168.10.1")
+                                            .desired_width(gw_w),
+                                    )
+                                    .changed()
+                                {
+                                    self.editor_dirty = true;
+                                }
                                 ui.label(
                                     RichText::new("可留空")
                                         .size(12.0)
@@ -1262,7 +1785,10 @@ impl eframe::App for QuickIpApp {
                                                         self.manual_dns,
                                                         "手动设置",
                                                     ) {
-                                                        self.manual_dns = true;
+                                                        if !self.manual_dns {
+                                                            self.manual_dns = true;
+                                                            self.editor_dirty = true;
+                                                        }
                                                     }
                                                     if winui_seg_btn(
                                                         ui,
@@ -1270,7 +1796,10 @@ impl eframe::App for QuickIpApp {
                                                         !self.manual_dns,
                                                         "自动获取",
                                                     ) {
-                                                        self.manual_dns = false;
+                                                        if self.manual_dns {
+                                                            self.manual_dns = false;
+                                                            self.editor_dirty = true;
+                                                        }
                                                     }
                                                 });
                                             });
@@ -1287,12 +1816,17 @@ impl eframe::App for QuickIpApp {
                                     .color(palette.text_secondary),
                             );
                             ui.add_space(4.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.dns_input)
-                                    .font(egui::TextStyle::Monospace)
-                                    .hint_text("223.5.5.5, 114.114.114.114")
-                                    .desired_width(f32::INFINITY),
-                            );
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.dns_input)
+                                        .font(egui::TextStyle::Monospace)
+                                        .hint_text("223.5.5.5, 114.114.114.114")
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .changed()
+                            {
+                                self.editor_dirty = true;
+                            }
                         } else {
                             ui.label(
                                 RichText::new("DNS 将由当前网络自动分配。")
@@ -1301,10 +1835,87 @@ impl eframe::App for QuickIpApp {
                             );
                         }
                     });
+
+                    // Card 3: P2 Optional Adapter Binding Card
+                    if !self.is_builtin_dhcp {
+                        ui.add_space(12.0);
+                        settings_card(ui, &palette, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("绑定目标网卡")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(palette.text),
+                                );
+                                if !self.draft.bound_adapter_guid.trim().is_empty() {
+                                    compact_badge(
+                                        ui,
+                                        "防误切保护",
+                                        palette.accent_soft,
+                                        palette.accent,
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "可选。绑定后在误选其他网卡时会强制弹窗警告；CLI 执行 --apply 时也会自动定位该网卡。",
+                                )
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                            );
+                            ui.add_space(8.0);
+
+                            let cur_bound_guid = self.draft.bound_adapter_guid.clone();
+                            let bound_label = if cur_bound_guid.trim().is_empty() {
+                                "不绑定（适用于任意网卡）".to_string()
+                            } else if let Some(found) = self
+                                .adapters
+                                .iter()
+                                .find(|a| a.guid.eq_ignore_ascii_case(&cur_bound_guid))
+                            {
+                                found.display_label()
+                            } else {
+                                format!("已离线：{}", self.draft.bound_display_name())
+                            };
+
+                            egui::ComboBox::from_id_salt("winui_b_bind_adapter_combo")
+                                .selected_text(bound_label)
+                                .width((ui.available_width() - 4.0).max(200.0))
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            cur_bound_guid.trim().is_empty(),
+                                            "不绑定（适用于任意网卡）",
+                                        )
+                                        .clicked()
+                                        && !cur_bound_guid.trim().is_empty()
+                                    {
+                                        self.draft.bound_adapter_guid.clear();
+                                        self.draft.bound_adapter_name.clear();
+                                        self.editor_dirty = true;
+                                    }
+                                    let list = self.adapters.clone();
+                                    for card in list {
+                                        let is_sel =
+                                            card.guid.eq_ignore_ascii_case(&cur_bound_guid);
+                                        if ui
+                                            .selectable_label(is_sel, card.display_label())
+                                            .clicked()
+                                            && !is_sel
+                                        {
+                                            self.draft.bound_adapter_guid = card.guid;
+                                            self.draft.bound_adapter_name = card.name;
+                                            self.editor_dirty = true;
+                                        }
+                                    }
+                                });
+                        });
+                    }
                 });
             });
 
-        // 5. WinUI 3 Settings Dialog (Theme + 4 Checkboxes, no extra sliders!)
+        // 5. WinUI 3 Settings Dialog (Theme + 4 Checkboxes + CLI Helper Card)
         if self.show_settings {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.show_settings = false;
@@ -1313,8 +1924,8 @@ impl eframe::App for QuickIpApp {
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(400.0)
-                .max_width(400.0)
+                .default_width(430.0)
+                .max_width(430.0)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .frame(
                     Frame::new()
@@ -1414,24 +2025,111 @@ impl eframe::App for QuickIpApp {
                         self.save_preferences();
                     }
 
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
+
+                    // P2 CLI Silent Apply Helper Card
+                    let example_name = if !self.is_builtin_dhcp && !self.draft.name.trim().is_empty()
+                    {
+                        self.draft.name.trim().to_string()
+                    } else if let Some(first) = self.profiles.first() {
+                        first.name.trim().to_string()
+                    } else {
+                        "DHCP".to_string()
+                    };
+                    let cli_cmd = format!("QuickIP.exe --apply \"{example_name}\"");
+
+                    Frame::new()
+                        .fill(palette.subtle_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.stroke))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("命令行静默切换 (CLI)")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette.text),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("复制命令")
+                                                        .size(11.5)
+                                                        .color(palette.accent),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx.copy_text(cli_cmd.clone());
+                                            self.set_status("已复制 CLI 静默切换命令", false);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(&cli_cmd)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(palette.text),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "可选参数：--adapter \"网卡名或GUID\" · --dns-only · --list · --help",
+                                )
+                                .size(11.0)
+                                .color(palette.text_secondary),
+                            );
+                        });
+
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new("关闭窗口后将继续在系统托盘运行；右键托盘图标可退出程序。")
-                            .size(12.0)
+                            .size(11.5)
                             .color(palette.text_secondary),
                     );
                 });
         }
 
-        // 6. Apply Confirmation Modal
+        // 6. Apply Confirmation Modal (with mandatory adapter binding mismatch banner)
         if let Some(confirm) = self.pending_confirm.clone() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.pending_confirm = None;
+            }
             egui::Window::new(&confirm.title)
                 .collapsible(false)
                 .resizable(false)
+                .default_width(420.0)
+                .max_width(460.0)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
+                    if let Some(warn) = &confirm.mismatch_warning {
+                        Frame::new()
+                            .fill(palette.warning_bg)
+                            .stroke(Stroke::new(1.0_f32, palette.warning))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(warn)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette.warning),
+                                );
+                            });
+                        ui.add_space(8.0);
+                    }
                     ui.label(
                         RichText::new("即将写入以下配置：")
                             .size(12.5)
@@ -1444,18 +2142,36 @@ impl eframe::App for QuickIpApp {
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.label(RichText::new(&confirm.summary).monospace());
                         });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
+                        let confirm_label = if confirm.mismatch_warning.is_some() {
+                            "仍要写入"
+                        } else {
+                            "确认写入"
+                        };
+                        let confirm_fill = if confirm.mismatch_warning.is_some() {
+                            palette.warning
+                        } else {
+                            palette.accent
+                        };
+                        let confirm_fg = if confirm.mismatch_warning.is_some() {
+                            if palette.dark {
+                                Color32::from_rgb(20, 16, 0)
+                            } else {
+                                Color32::WHITE
+                            }
+                        } else {
+                            palette.accent_text
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("确认写入")
-                                        .color(palette.accent_text)
-                                        .strong(),
+                                    RichText::new(confirm_label).color(confirm_fg).strong(),
                                 )
-                                .fill(palette.accent),
+                                .fill(confirm_fill),
                             )
                             .clicked()
                         {
@@ -1471,7 +2187,32 @@ impl eframe::App for QuickIpApp {
                 });
         }
 
-        // 7. WinUI 3 Tray Flyout Viewport
+        // 7. Standalone WinUI 3 Field Diagnostics Modal
+        if let Some(dact) =
+            show_diagnostics_modal(ctx, &palette, &mut self.diagnostics, self.snapshot.as_ref())
+        {
+            match dact {
+                DiagnosticsAction::RunPing { target, count } => {
+                    self.diagnostics.tab = DiagnosticsTab::Ping;
+                    self.trigger_ping(ctx, target, count);
+                }
+                DiagnosticsAction::RefreshArp => {
+                    self.trigger_arp_refresh(ctx);
+                }
+                DiagnosticsAction::RunScan { subnet } => {
+                    self.trigger_subnet_scan(ctx, subnet);
+                }
+                DiagnosticsAction::CopyText { value, label } => {
+                    ctx.copy_text(value);
+                    self.set_status(label, false);
+                }
+                DiagnosticsAction::Close => {
+                    self.diagnostics.open = false;
+                }
+            }
+        }
+
+        // 8. WinUI 3 Tray Flyout Viewport
         let has_backup = self.has_backup_for_current();
         if let Some(qact) = show_quick_panel_viewport(
             ctx,
@@ -1546,6 +2287,7 @@ fn winui_profile_item(
     detail: &str,
     selected: bool,
     active: bool,
+    bound_badge: Option<&str>,
 ) -> bool {
     let fill = if selected {
         palette.subtle_hover
@@ -1570,9 +2312,20 @@ fn winui_profile_item(
                         .strong()
                         .color(palette.text),
                 );
-                if active {
+                if active || bound_badge.is_some() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        compact_badge(ui, "生效", palette.success_bg, palette.success);
+                        if active {
+                            compact_badge(ui, "生效", palette.success_bg, palette.success);
+                        }
+                        if let Some(bound) = bound_badge {
+                            let short: String = bound.chars().take(6).collect();
+                            let label = if bound.chars().count() > 6 {
+                                format!("绑:{short}…")
+                            } else {
+                                format!("绑:{short}")
+                            };
+                            compact_badge(ui, &label, palette.accent_soft, palette.accent);
+                        }
                     });
                 }
             });

@@ -417,3 +417,125 @@ pub fn set_startup_task(enabled: bool) -> Result<(), String> {
         Ok(())
     }
 }
+
+/// Attaches to the parent console process on Windows so CLI flags print output in GUI subsystem builds.
+pub fn attach_parent_console() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// Opens a native Win32 Open File dialog filtered to JSON files (`OFN_NOCHANGEDIR` keeps CWD intact).
+pub fn pick_json_open_file() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows::core::{PCWSTR, PWSTR};
+        use windows::Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+            OPENFILENAMEW,
+        };
+
+        let filter: Vec<u16> = "JSON 方案文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let def_ext: Vec<u16> = "json\0".encode_utf16().collect();
+        let title: Vec<u16> = "导入 QuickIP 网络方案\0".encode_utf16().collect();
+        let mut file_buf = vec![0u16; 1024];
+
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            nFilterIndex: 1,
+            lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+            nMaxFile: file_buf.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+            Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) }.as_bool();
+        if !ok {
+            return None;
+        }
+        let end = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        if end == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(OsString::from_wide(
+            &file_buf[..end],
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Opens a native Win32 Save File dialog filtered to JSON files (`OFN_NOCHANGEDIR` keeps CWD intact).
+pub fn pick_json_save_file(default_name: &str) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows::core::{PCWSTR, PWSTR};
+        use windows::Win32::UI::Controls::Dialogs::{
+            GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+            OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+
+        let filter: Vec<u16> = "JSON 方案文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let def_ext: Vec<u16> = "json\0".encode_utf16().collect();
+        let title: Vec<u16> = "导出 QuickIP 网络方案\0".encode_utf16().collect();
+        let mut file_buf = vec![0u16; 1024];
+        for (i, ch) in default_name
+            .encode_utf16()
+            .take(file_buf.len().saturating_sub(1))
+            .enumerate()
+        {
+            file_buf[i] = ch;
+        }
+
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            nFilterIndex: 1,
+            lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+            nMaxFile: file_buf.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+            Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) }.as_bool();
+        if !ok {
+            return None;
+        }
+        let end = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        if end == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(OsString::from_wide(
+            &file_buf[..end],
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = default_name;
+        None
+    }
+}
+

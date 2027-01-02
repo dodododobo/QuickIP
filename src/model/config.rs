@@ -47,6 +47,20 @@ pub struct NetConfig {
     pub gateway: String,
     #[serde(rename = "Dns", alias = "dns", default)]
     pub dns: Vec<String>,
+    #[serde(
+        rename = "BoundAdapterGuid",
+        alias = "bound_adapter_guid",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub bound_adapter_guid: String,
+    #[serde(
+        rename = "BoundAdapterName",
+        alias = "bound_adapter_name",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub bound_adapter_name: String,
 }
 
 impl NetConfig {
@@ -57,6 +71,8 @@ impl NetConfig {
             addresses: Vec::new(),
             gateway: String::new(),
             dns: Vec::new(),
+            bound_adapter_guid: String::new(),
+            bound_adapter_name: String::new(),
         }
     }
 
@@ -167,6 +183,22 @@ impl NetConfig {
 
     pub fn matches_full(&self, other: &NetConfig) -> bool {
         self.same_ip(other) && self.dns == other.dns
+    }
+
+    pub fn is_bound_mismatch(&self, current_guid: &str) -> bool {
+        !self.bound_adapter_guid.trim().is_empty()
+            && !self
+                .bound_adapter_guid
+                .trim()
+                .eq_ignore_ascii_case(current_guid.trim())
+    }
+
+    pub fn bound_display_name(&self) -> &str {
+        if !self.bound_adapter_name.trim().is_empty() {
+            self.bound_adapter_name.trim()
+        } else {
+            self.bound_adapter_guid.trim()
+        }
     }
 }
 
@@ -279,14 +311,12 @@ impl Storage {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn export_profiles_to(&self, dest: &Path, profiles: &[NetConfig]) -> Result<(), String> {
         let json = serde_json::to_string_pretty(profiles)
             .map_err(|e| format!("序列化方案失败：{e}"))?;
         fs::write(dest, json).map_err(|e| format!("导出方案失败：{e}"))
     }
 
-    #[allow(dead_code)]
     pub fn import_profiles_from(&self, src: &Path) -> Result<Vec<NetConfig>, String> {
         let raw = fs::read_to_string(src).map_err(|e| format!("读取导入文件失败：{e}"))?;
         let trimmed = raw.trim_start_matches('\u{feff}');
@@ -337,6 +367,7 @@ mod tests {
         assert_eq!(profiles.len(), 1);
         profiles[0].validate(false).unwrap();
         assert_eq!(profiles[0].addresses[1].mask, "255.255.255.0");
+        assert!(profiles[0].bound_adapter_guid.is_empty());
     }
 
     #[test]
@@ -347,11 +378,70 @@ mod tests {
             addresses: vec![Address::new("192.168.10.100", "/24")],
             gateway: "192.168.20.1".into(),
             dns: vec![],
+            ..Default::default()
         };
         assert!(cfg.validate(false).is_err());
         cfg.gateway = "192.168.10.100".into();
         assert!(cfg.validate(false).is_err());
         cfg.gateway = "192.168.10.1".into();
         assert!(cfg.validate(false).is_ok());
+    }
+
+    #[test]
+    fn test_adapter_binding_serde_and_mismatch() {
+        let unbound = NetConfig {
+            name: "通用".into(),
+            dhcp: false,
+            addresses: vec![Address::new("192.168.10.100", "255.255.255.0")],
+            ..Default::default()
+        };
+        let unbound_json = serde_json::to_string(&unbound).unwrap();
+        assert!(!unbound_json.contains("BoundAdapterGuid"));
+        assert!(!unbound_json.contains("BoundAdapterName"));
+        assert!(!unbound.is_bound_mismatch("{11111111-2222-3333-4444-555555555555}"));
+
+        let bound = NetConfig {
+            name: "产线 A".into(),
+            dhcp: false,
+            addresses: vec![Address::new("192.168.10.100", "255.255.255.0")],
+            bound_adapter_guid: "{11111111-2222-3333-4444-555555555555}".into(),
+            bound_adapter_name: "以太网".into(),
+            ..Default::default()
+        };
+        let bound_json = serde_json::to_string(&bound).unwrap();
+        assert!(bound_json.contains("BoundAdapterGuid"));
+        assert!(bound_json.contains("BoundAdapterName"));
+        let round_trip: NetConfig = serde_json::from_str(&bound_json).unwrap();
+        assert_eq!(round_trip.bound_display_name(), "以太网");
+        assert!(!round_trip.is_bound_mismatch("{11111111-2222-3333-4444-555555555555}"));
+        assert!(!round_trip.is_bound_mismatch(&"{11111111-2222-3333-4444-555555555555}".to_uppercase()));
+        assert!(round_trip.is_bound_mismatch("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"));
+    }
+
+    #[test]
+    fn test_export_import_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "quickip-io-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("profiles.json");
+        let storage = Storage::new(dir.clone());
+        let profiles = vec![NetConfig {
+            name: "PLC".into(),
+            dhcp: false,
+            addresses: vec![Address::new("192.168.10.100", "/24")],
+            gateway: "192.168.10.1".into(),
+            dns: vec!["223.5.5.5".into()],
+            bound_adapter_guid: "{11111111-2222-3333-4444-555555555555}".into(),
+            bound_adapter_name: "以太网".into(),
+        }];
+        storage.export_profiles_to(&file, &profiles).unwrap();
+        let loaded = storage.import_profiles_from(&file).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "PLC");
+        assert_eq!(loaded[0].addresses[0].mask, "255.255.255.0");
+        assert_eq!(loaded[0].bound_adapter_name, "以太网");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

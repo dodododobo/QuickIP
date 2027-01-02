@@ -192,7 +192,6 @@ impl AdapterSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct ArpEntry {
     pub if_index: u32,
     pub adapter_name: String,
@@ -202,7 +201,6 @@ pub struct ArpEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct PingHop {
     pub seq: u32,
     pub success: bool,
@@ -212,7 +210,6 @@ pub struct PingHop {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct PingSummary {
     pub target: String,
     pub sent: u32,
@@ -223,13 +220,57 @@ pub struct PingSummary {
     pub hops: Vec<PingHop>,
 }
 
-#[allow(dead_code)]
 impl PingSummary {
     pub fn loss_percent(&self) -> u32 {
         if self.sent == 0 {
             return 0;
         }
         ((self.sent - self.received) * 100) / self.sent
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanHost {
+    pub ip: String,
+    pub rtt_ms: Option<u32>,
+    pub mac: String,
+    pub is_self: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanResult {
+    pub subnet: String,
+    pub duration_ms: u64,
+    pub hosts: Vec<ScanHost>,
+}
+
+/// Lightweight OUI prefix lookup for common industrial automation & PC vendors.
+pub fn lookup_mac_vendor(mac: &str) -> &'static str {
+    let clean: String = mac
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .take(6)
+        .collect();
+    if clean.len() < 6 {
+        return "";
+    }
+    match clean.as_str() {
+        "001B1B" | "000E8C" | "286336" => "Siemens",
+        "BCAD28" | "C056E3" | "4419B6" => "Hikvision",
+        "3CEF8C" | "A0BD1D" => "Dahua",
+        "00000A" => "Omron",
+        "00180B" => "Mitsubishi",
+        "003053" => "Basler",
+        "0000BC" => "Rockwell",
+        "000105" => "Beckhoff",
+        "A8A159" | "E884A5" | "3C58C2" => "Intel",
+        "00E04C" => "Realtek",
+        "50C7BF" => "TP-Link",
+        "00E0FC" => "Huawei",
+        "001AA1" => "Cisco",
+        _ => "",
     }
 }
 
@@ -241,10 +282,15 @@ pub trait NetworkBackend: Send + Sync {
     fn dhcp_release(&self, adapter: &AdapterInfo) -> Result<String, String>;
     fn dhcp_renew(&self, adapter: &AdapterInfo) -> Result<String, String>;
     fn flush_dns(&self) -> Result<String, String>;
-    #[allow(dead_code)]
     fn read_arp_table(&self, adapters: &[AdapterInfo]) -> Result<Vec<ArpEntry>, String>;
-    #[allow(dead_code)]
     fn ping(&self, target: &str, count: u32, timeout_ms: u32) -> Result<PingSummary, String>;
+    fn scan_subnet_24(
+        &self,
+        subnet_input: &str,
+        adapters: &[AdapterInfo],
+        self_ips: &[String],
+        gateways: &[String],
+    ) -> Result<ScanResult, String>;
 }
 
 pub fn create_default_backend() -> Box<dyn NetworkBackend> {

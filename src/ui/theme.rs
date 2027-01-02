@@ -34,6 +34,8 @@ pub struct WinUiPalette {
     pub success_bg: Color32,
     pub danger: Color32,
     pub danger_bg: Color32,
+    pub warning: Color32,
+    pub warning_bg: Color32,
 }
 
 impl WinUiPalette {
@@ -69,6 +71,8 @@ impl WinUiPalette {
                 success_bg: Color32::from_rgb(0x1E, 0x38, 0x24),
                 danger: Color32::from_rgb(0xFF, 0x99, 0xA4),
                 danger_bg: Color32::from_rgb(0x44, 0x24, 0x28),
+                warning: Color32::from_rgb(0xFC, 0xE1, 0x00),
+                warning_bg: Color32::from_rgb(0x43, 0x35, 0x19),
             }
         } else {
             Self {
@@ -93,6 +97,8 @@ impl WinUiPalette {
                 success_bg: Color32::from_rgb(0xDF, 0xF6, 0xDD),
                 danger: Color32::from_rgb(0xC4, 0x2B, 0x1C),
                 danger_bg: Color32::from_rgb(0xFD, 0xE7, 0xE9),
+                warning: Color32::from_rgb(0x9D, 0x5D, 0x00),
+                warning_bg: Color32::from_rgb(0xFF, 0xF4, 0xCE),
             }
         }
     }
@@ -393,4 +399,36 @@ pub fn winui_seg_btn(ui: &mut Ui, palette: &WinUiPalette, selected: bool, label:
             .min_size(vec2(0.0, 26.0)),
     )
     .clicked()
+}
+
+/// WinUI 3 Pivot/tab button with a bottom accent underline when selected.
+pub fn winui_pivot_tab(ui: &mut Ui, palette: &WinUiPalette, selected: bool, label: &str) -> bool {
+    let fg = if selected {
+        palette.text
+    } else {
+        palette.text_secondary
+    };
+    let mut text = egui::RichText::new(label).size(13.5).color(fg);
+    if selected {
+        text = text.strong();
+    }
+    let resp = ui.add(
+        egui::Button::new(text)
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(4))
+            .min_size(vec2(0.0, 32.0)),
+    );
+    if selected {
+        let r = resp.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                pos2(r.left() + 8.0, r.bottom() - 2.5_f32),
+                pos2(r.right() - 8.0, r.bottom()),
+            ),
+            1.5_f32,
+            palette.accent,
+        );
+    }
+    resp.clicked()
 }

@@ -57,19 +57,23 @@ jobs:
           $tag = "${{ github.ref_name }}"
           $sha = (Get-Content ".\QuickIP.exe.sha256").Trim()
           $sizeMB = [math]::Round((Get-Item ".\QuickIP.exe").Length / 1MB, 2)
-          $notes = @"
-          ## QuickIP $tag (Windows x64 Rust 原生单文件版)
-
-          - 单文件免安装、零运行时依赖（体积约 ${sizeMB} MB，已嵌入应用图标与 UAC 管理员清单）
-          - 标准 Windows 11 WinUI 3 双栏界面，自动跟随浅色/深色与系统强调色
-          - 支持同网卡多静态 IPv4、独立修改 DNS、命名方案管理、修改前自动备份与失败自动回滚
-          - 原生系统托盘动态状态图标、悬浮快捷面板（追加/替换临时 IP）、网线插拔实时刷新
-
-          ### SHA256 校验
-          ``````
-          $sha
-          ``````
-          "@
+          $notesLines = @(
+            "## QuickIP $tag (Windows x64 Rust 原生单文件版)"
+            ""
+            "- 单文件免安装、零运行时依赖（体积约 ${sizeMB} MB，已嵌入应用图标与 UAC 管理员清单）"
+            "- 标准 Windows 11 WinUI 3 双栏界面，自动跟随浅色/深色与系统强调色"
+            "- 支持同网卡多静态 IPv4、独立修改 DNS、命名方案搜索、JSON 导入/导出、从当前网卡载入与未保存提示"
+            "- 可选「方案绑定网卡」防误切保护：误选其他网卡时顶部警示并强制二次确认"
+            "- 内置轻量「现场诊断」弹窗：快速 Ping、ARP 邻居表（含常见工业厂商识别）与 /24 网段并发快扫"
+            "- 支持 CLI 静默切换模式：``--apply`` / ``--adapter`` / ``--dns-only`` / ``--list`` / ``--help``"
+            "- 原生系统托盘动态状态图标、悬浮快捷面板（追加/替换临时 IP）、网线插拔实时刷新与安全回滚"
+            ""
+            "### SHA256 校验"
+            '```'
+            $sha
+            '```'
+          )
+          $notesLines | Set-Content -Encoding UTF8 ".\release_notes.md"
           gh release create $tag .\QuickIP.exe .\QuickIP.exe.sha256 `
             --title "QuickIP $tag (Windows x64)" `
-            --notes $notes
+            --notes-file ".\release_notes.md"

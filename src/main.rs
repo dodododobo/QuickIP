@@ -1,21 +1,37 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
 mod model;
 mod network;
 mod platform;
 mod ui;
 
-use crate::platform::system::acquire_single_instance;
+use crate::platform::system::{acquire_single_instance, attach_parent_console};
 use crate::ui::theme::build_app_icon;
 use crate::ui::QuickIpApp;
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    match cli::parse_cli_args(&args) {
+        Ok(Some(cmd)) => {
+            attach_parent_console();
+            let code = cli::execute(cmd);
+            std::process::exit(code);
+        }
+        Err(err) => {
+            attach_parent_console();
+            eprintln!("参数错误：{err}");
+            std::process::exit(1);
+        }
+        Ok(None) => {}
+    }
+
     let _single_instance = match acquire_single_instance() {
         Some(guard) => guard,
         None => return Ok(()),
     };
 
-    let start_in_tray = std::env::args().any(|a| a.eq_ignore_ascii_case("--tray"));
+    let start_in_tray = args.iter().any(|a| a.eq_ignore_ascii_case("--tray"));
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

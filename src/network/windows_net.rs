@@ -2,12 +2,12 @@
 
 use crate::model::{ipv4, Address, NetConfig};
 use crate::network::{
-    AdapterInfo, AdapterSnapshot, AdapterType, ArpEntry, LinkStatus, NetworkBackend, PingHop,
-    PingSummary,
+    lookup_mac_vendor, AdapterInfo, AdapterSnapshot, AdapterType, ArpEntry, LinkStatus,
+    NetworkBackend, PingHop, PingSummary, ScanHost, ScanResult,
 };
 use crate::platform::system::decode_oem_bytes;
 use chrono::{DateTime, Local};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::windows::ffi::OsStringExt;
@@ -465,6 +465,144 @@ impl NetworkBackend for WindowsNetworkBackend {
             hops,
         })
     }
+
+    fn scan_subnet_24(
+        &self,
+        subnet_input: &str,
+        adapters: &[AdapterInfo],
+        self_ips: &[String],
+        gateways: &[String],
+    ) -> Result<ScanResult, String> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Mutex;
+
+        let (base_u32, subnet_label) = ipv4::parse_cidr_24_base(subnet_input)?;
+        let start = std::time::Instant::now();
+        let self_set: HashSet<String> = self_ips.iter().cloned().collect();
+        let gw_set: HashSet<String> = gateways.iter().cloned().collect();
+        let cursor = AtomicU32::new(1);
+        let found: Mutex<Vec<(u32, String, Option<u32>, bool)>> = Mutex::new(Vec::new());
+
+        let worker_count = 32usize;
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    // Each thread MUST own its own ICMP handle.
+                    let handle = match unsafe { IcmpCreateFile() } {
+                        Ok(h) => h,
+                        Err(_) => return,
+                    };
+                    let send_data = b"QuickIP-Scan";
+                    let reply_size =
+                        std::mem::size_of::<ICMP_ECHO_REPLY>() + send_data.len() + 32;
+                    let mut reply_buf = vec![0u8; reply_size];
+
+                    loop {
+                        let host = cursor.fetch_add(1, Ordering::Relaxed);
+                        if host > 254 {
+                            break;
+                        }
+                        let ip_u32 = base_u32 | host;
+                        let ip_str = ipv4::format_u32(ip_u32);
+                        if self_set.contains(&ip_str) {
+                            if let Ok(mut list) = found.lock() {
+                                list.push((ip_u32, ip_str, None, true));
+                            }
+                            continue;
+                        }
+
+                        let octets = ip_u32.to_be_bytes();
+                        let dest_addr = u32::from_ne_bytes(octets);
+                        let ret = unsafe {
+                            IcmpSendEcho(
+                                handle,
+                                dest_addr,
+                                send_data.as_ptr() as *const _,
+                                send_data.len() as u16,
+                                None,
+                                reply_buf.as_mut_ptr() as *mut _,
+                                reply_buf.len() as u32,
+                                220,
+                            )
+                        };
+                        if ret > 0 {
+                            let reply = unsafe { &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY) };
+                            if reply.Status == 0 {
+                                if let Ok(mut list) = found.lock() {
+                                    list.push((
+                                        ip_u32,
+                                        ip_str,
+                                        Some(reply.RoundTripTime),
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    let _ = unsafe { IcmpCloseHandle(handle) };
+                });
+            }
+        });
+
+        let arp_map: HashMap<String, String> = self
+            .read_arp_table(adapters)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.ip, e.mac))
+            .collect();
+
+        let self_mac = adapters
+            .first()
+            .map(|a| a.mac_address.clone())
+            .unwrap_or_else(|| "—".to_string());
+
+        let mut rows = found.into_inner().unwrap_or_default();
+        rows.sort_by_key(|(ip_u32, _, _, _)| *ip_u32);
+
+        let hosts = rows
+            .into_iter()
+            .map(|(_, ip, rtt_ms, is_self)| {
+                if is_self {
+                    ScanHost {
+                        ip,
+                        rtt_ms: None,
+                        mac: self_mac.clone(),
+                        is_self: true,
+                        note: "当前电脑".to_string(),
+                    }
+                } else {
+                    let mac = arp_map
+                        .get(&ip)
+                        .cloned()
+                        .unwrap_or_else(|| "—".to_string());
+                    let vendor = lookup_mac_vendor(&mac);
+                    let note = if gw_set.contains(&ip) {
+                        if !vendor.is_empty() {
+                            format!("默认网关 / {vendor}")
+                        } else {
+                            "默认网关".to_string()
+                        }
+                    } else {
+                        vendor.to_string()
+                    };
+                    ScanHost {
+                        ip,
+                        rtt_ms,
+                        mac,
+                        is_self: false,
+                        note,
+                    }
+                }
+            })
+            .collect();
+
+        Ok(ScanResult {
+            subnet: subnet_label,
+            duration_ms: start.elapsed().as_millis() as u64,
+            hosts,
+        })
+    }
 }
 
 fn for_each_adapter_raw<F>(mut visitor: F) -> Result<(), String>
@@ -623,6 +761,7 @@ fn read_registry_config(guid: &str, fallback_dhcp: bool) -> Result<(NetConfig, S
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect(),
+        ..Default::default()
     };
 
     for (i, ip) in ips.iter().enumerate() {

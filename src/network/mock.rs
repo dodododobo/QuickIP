@@ -1,9 +1,9 @@
 //! Mock network backend for cross-platform unit testing and non-Windows UI preview.
 
-use crate::model::{Address, NetConfig};
+use crate::model::{ipv4, Address, NetConfig};
 use crate::network::{
     AdapterInfo, AdapterSnapshot, AdapterType, ArpEntry, LinkStatus, NetworkBackend, PingHop,
-    PingSummary,
+    PingSummary, ScanHost, ScanResult,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -62,6 +62,7 @@ impl MockNetworkBackend {
                     ],
                     gateway: "192.168.10.1".to_string(),
                     dns: vec!["223.5.5.5".to_string(), "114.114.114.114".to_string()],
+                    ..Default::default()
                 },
                 warning: String::new(),
                 live_ipv4: vec![
@@ -249,6 +250,79 @@ impl NetworkBackend for MockNetworkBackend {
             hops,
         })
     }
+
+    fn scan_subnet_24(
+        &self,
+        subnet_input: &str,
+        adapters: &[AdapterInfo],
+        self_ips: &[String],
+        gateways: &[String],
+    ) -> Result<ScanResult, String> {
+        let (base_u32, subnet_label) = ipv4::parse_cidr_24_base(subnet_input)?;
+        let mut rows: Vec<(u32, ScanHost)> = vec![
+            (
+                base_u32 | 1,
+                ScanHost {
+                    ip: ipv4::format_u32(base_u32 | 1),
+                    rtt_ms: Some(1),
+                    mac: "00-1B-1B-44-A0-01".to_string(),
+                    is_self: false,
+                    note: if gateways.iter().any(|g| g == &ipv4::format_u32(base_u32 | 1)) {
+                        "默认网关 / Siemens".to_string()
+                    } else {
+                        "Siemens".to_string()
+                    },
+                },
+            ),
+            (
+                base_u32 | 12,
+                ScanHost {
+                    ip: ipv4::format_u32(base_u32 | 12),
+                    rtt_ms: Some(1),
+                    mac: "00-0E-8C-77-12-B4".to_string(),
+                    is_self: false,
+                    note: "Siemens".to_string(),
+                },
+            ),
+            (
+                base_u32 | 88,
+                ScanHost {
+                    ip: ipv4::format_u32(base_u32 | 88),
+                    rtt_ms: Some(2),
+                    mac: "BC-AD-28-91-0F-12".to_string(),
+                    is_self: false,
+                    note: "Hikvision".to_string(),
+                },
+            ),
+        ];
+
+        let self_mac = adapters
+            .first()
+            .map(|a| a.mac_address.clone())
+            .unwrap_or_else(|| "—".to_string());
+        for ip_str in self_ips {
+            if let Ok(ip_u32) = ipv4::parse_number(ip_str, "IP") {
+                if (ip_u32 & 0xFFFF_FF00) == base_u32 && !rows.iter().any(|(k, _)| *k == ip_u32) {
+                    rows.push((
+                        ip_u32,
+                        ScanHost {
+                            ip: ip_str.clone(),
+                            rtt_ms: None,
+                            mac: self_mac.clone(),
+                            is_self: true,
+                            note: "当前电脑".to_string(),
+                        },
+                    ));
+                }
+            }
+        }
+        rows.sort_by_key(|(ip_u32, _)| *ip_u32);
+        Ok(ScanResult {
+            subnet: subnet_label,
+            duration_ms: 18,
+            hosts: rows.into_iter().map(|(_, h)| h).collect(),
+        })
+    }
 }
 
 fn extract_kv(args: &str, key: &str) -> Option<String> {
@@ -297,6 +371,7 @@ mod tests {
             addresses: vec![Address::new("10.0.0.50", "/24")],
             gateway: "10.0.0.1".into(),
             dns: vec!["8.8.8.8".into()],
+            ..Default::default()
         };
 
         *backend.fail_next_op.lock().unwrap() = Some("模拟 netsh 失败".to_string());
@@ -307,5 +382,30 @@ mod tests {
         assert!(err.contains("已自动恢复原配置"));
         let after = backend.read_snapshot(&adapter).unwrap().settings;
         assert!(after.matches_full(&before));
+    }
+
+    #[test]
+    fn test_scan_subnet_24() {
+        let backend = MockNetworkBackend::with_demo_data();
+        let adapters = backend.list_adapters().unwrap();
+        let res = backend
+            .scan_subnet_24(
+                "192.168.10.0/24",
+                &adapters,
+                &["192.168.10.50".to_string()],
+                &["192.168.10.1".to_string()],
+            )
+            .unwrap();
+        assert_eq!(res.subnet, "192.168.10.0/24");
+        let ips: Vec<&str> = res.hosts.iter().map(|h| h.ip.as_str()).collect();
+        assert_eq!(
+            ips,
+            vec!["192.168.10.1", "192.168.10.12", "192.168.10.50", "192.168.10.88"]
+        );
+        assert!(res.hosts[0].note.contains("默认网关"));
+        assert!(res.hosts[2].is_self);
+        assert!(backend
+            .scan_subnet_24("192.168.10.0/16", &adapters, &[], &[])
+            .is_err());
     }
 }
