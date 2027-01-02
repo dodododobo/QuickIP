@@ -15,7 +15,7 @@ pub mod tokens;
 pub mod view_model;
 
 use crate::network::{AdapterInfo, LinkStatus};
-use crate::platform::dwm::apply_winui_mica;
+use crate::platform::dwm::apply_window_backdrop;
 use crate::ui::controls::{
     paint_brand_badge, winui_badge, winui_content_dialog, winui_hamburger_btn, winui_nav_item,
     DialogOutcome, FluentIcon,
@@ -24,7 +24,8 @@ use crate::ui::quick_panel::show_quick_panel_viewport;
 use crate::ui::tokens::{configure_fonts, WinUiTokens};
 use crate::ui::view_model::{NavPage, QuickIpViewModel};
 use egui::{
-    vec2, Align, CornerRadius, Frame, Layout, Margin, Rect, RichText, Stroke, ViewportCommand,
+    pos2, vec2, Align, CornerRadius, Frame, Layout, Margin, Rect, RichText, Stroke,
+    ViewportCommand,
 };
 
 pub struct QuickIpApp {
@@ -40,6 +41,10 @@ impl QuickIpApp {
 }
 
 impl eframe::App for QuickIpApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.vm.active_clear_color
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.vm.start_hidden_in_tray && !self.vm.applied_initial_hide {
             self.vm.applied_initial_hide = true;
@@ -55,15 +60,29 @@ impl eframe::App for QuickIpApp {
         self.vm.maybe_auto_refresh(ctx);
 
         let dark = self.vm.resolve_dark();
-        if self.vm.last_dark != Some(dark) {
+        let material = self.vm.prefs.material;
+        if self.vm.last_dark != Some(dark)
+            || self.vm.last_material != Some(material)
+            || self.vm.force_dwm_recheck
+        {
             self.vm.last_dark = Some(dark);
-            apply_winui_mica(frame, dark);
+            self.vm.last_material = Some(material);
+            self.vm.force_dwm_recheck = false;
+            self.vm.backdrop_report = apply_window_backdrop(frame, dark, material);
+            self.vm.quick_panel.dwm_synced = None;
         }
 
-        let tokens = WinUiTokens::new(dark);
+        let tokens = WinUiTokens::from_appearance(
+            dark,
+            material,
+            self.vm.prefs.material_translucency,
+            self.vm.prefs.glass_rim_highlight,
+            self.vm.backdrop_report.applied,
+        );
+        self.vm.active_clear_color = tokens.clear_color_rgba();
         tokens.apply_to_egui(ctx);
 
-        // 1. Top WinUI 3 Shell Bar (seamless with Windows 11 native titlebar color)
+        // 1. Top WinUI 3 Shell Bar (seamless with Windows 11 native titlebar color / DWM backdrop)
         egui::TopBottomPanel::top("winui3_shell_header")
             .exact_height(46.0)
             .show_separator_line(false)
@@ -86,7 +105,12 @@ impl eframe::App for QuickIpApp {
                             .strong()
                             .color(tokens.text),
                     );
-                    winui_badge(ui, "WinUI 3", tokens.subtle_hover, tokens.text_secondary);
+                    let shell_badge = if tokens.translucent {
+                        tokens.material.badge_label()
+                    } else {
+                        "WinUI 3"
+                    };
+                    winui_badge(ui, shell_badge, tokens.subtle_hover, tokens.text_secondary);
 
                     // Persistent Global Target Adapter Context Switcher
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -237,7 +261,7 @@ impl eframe::App for QuickIpApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(tokens.shell_bg).inner_margin(Margin::same(0)))
             .show(ctx, |ui| {
-                Frame::new()
+                let frame_resp = Frame::new()
                     .fill(tokens.layer_bg)
                     .stroke(Stroke::new(1.0_f32, tokens.card_stroke))
                     .corner_radius(CornerRadius {
@@ -266,6 +290,18 @@ impl eframe::App for QuickIpApp {
                             }
                         }
                     });
+
+                if tokens.glass_rim_enabled {
+                    let r = frame_resp.response.rect;
+                    ui.painter().line_segment(
+                        [pos2(r.left() + 8.0, r.top() + 1.0), pos2(r.right(), r.top() + 1.0)],
+                        Stroke::new(1.0_f32, tokens.glass_rim_top),
+                    );
+                    ui.painter().line_segment(
+                        [pos2(r.left() + 1.0, r.top() + 8.0), pos2(r.left() + 1.0, r.bottom())],
+                        Stroke::new(1.0_f32, tokens.glass_rim_stroke),
+                    );
+                }
             });
 
         // 4. WinUI 3 ContentDialog Confirmation Overlay
@@ -303,6 +339,14 @@ impl eframe::App for QuickIpApp {
             self.vm.busy,
         ) {
             self.vm.handle_quick_panel_action(ctx, action, dark);
+        }
+
+        // Ensure immediate DWM backdrop sync if user switched theme/material or clicked Recheck this frame
+        if self.vm.last_material != Some(self.vm.prefs.material)
+            || self.vm.last_dark != Some(self.vm.resolve_dark())
+            || self.vm.force_dwm_recheck
+        {
+            ctx.request_repaint();
         }
     }
 }

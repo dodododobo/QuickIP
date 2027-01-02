@@ -37,6 +37,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("QuickIP")
             .with_icon(build_app_icon())
+            .with_decorations(true)
+            .with_transparent(cfg!(windows))
             .with_inner_size([1000.0, 660.0])
             .with_min_inner_size([860.0, 580.0]),
         ..Default::default()

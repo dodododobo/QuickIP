@@ -168,10 +168,34 @@ mod win {
                     to_wide("QuickIP_v2_Activate_Instance").as_ptr(),
                 ));
 
-                let icon_static = create_status_icon(0x00, 0x67, 0xC0);
-                let icon_dhcp = create_status_icon(0x16, 0xA3, 0x4A);
-                let icon_disconnected = create_status_icon(0xEA, 0x58, 0x0C);
-                let icon_error = create_status_icon(0xDC, 0x26, 0x26);
+                let icon_static = create_status_icon(
+                    (0x5E, 0xE2, 0xFF),
+                    (0x26, 0xBD, 0xF8),
+                    (0x38, 0xBD, 0xF8),
+                    (0x0A, 0x84, 0xFF),
+                    (0x00, 0x58, 0xB8),
+                );
+                let icon_dhcp = create_status_icon(
+                    (0x6E, 0xEE, 0x9C),
+                    (0x34, 0xD3, 0x99),
+                    (0x4A, 0xDE, 0x80),
+                    (0x16, 0xA3, 0x4A),
+                    (0x0B, 0x6E, 0x24),
+                );
+                let icon_disconnected = create_status_icon(
+                    (0xFD, 0xE0, 0x47),
+                    (0xFA, 0xCC, 0x15),
+                    (0xFA, 0xCC, 0x15),
+                    (0xEA, 0x8C, 0x00),
+                    (0xA1, 0x52, 0x00),
+                );
+                let icon_error = create_status_icon(
+                    (0xFD, 0xA4, 0xAF),
+                    (0xFB, 0x71, 0x85),
+                    (0xFB, 0x71, 0x85),
+                    (0xDC, 0x26, 0x26),
+                    (0x99, 0x1B, 0x1B),
+                );
 
                 let mut nid = NOTIFYICONDATAW {
                     cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -182,7 +206,7 @@ mod win {
                     hIcon: icon_disconnected,
                     ..Default::default()
                 };
-                write_wide_buf(&mut nid.szTip, "QuickIP v2.0");
+                write_wide_buf(&mut nid.szTip, "QuickIP");
                 let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
                 let ctx_box = Box::new(WindowContext {
@@ -450,7 +474,13 @@ mod win {
         let _ = DestroyMenu(menu);
     }
 
-    unsafe fn create_status_icon(r: u8, g: u8, b: u8) -> HICON {
+    unsafe fn create_status_icon(
+        upper_light: (u8, u8, u8),
+        upper_dark: (u8, u8, u8),
+        lower_start: (u8, u8, u8),
+        lower_mid: (u8, u8, u8),
+        lower_end: (u8, u8, u8),
+    ) -> HICON {
         const SIZE: i32 = 32;
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -470,31 +500,23 @@ mod win {
         };
 
         if !bits.is_null() {
+            let rgba = crate::ui::tokens::render_minimal_swap_wings_rgba(
+                SIZE as usize,
+                0.82,
+                upper_light,
+                upper_dark,
+                lower_start,
+                lower_mid,
+                lower_end,
+            );
             let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize);
-            let center = (SIZE as f32 - 1.0) / 2.0;
-            let outer_r = 14.0f32;
-            let inner_r = 5.5f32;
-            for y in 0..SIZE {
-                for x in 0..SIZE {
-                    let dx = x as f32 - center;
-                    let dy = y as f32 - center;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    let px = if dist <= outer_r {
-                        let is_dot = dist <= inner_r;
-                        let is_ring = dist > outer_r - 2.0;
-                        let (pr, pg, pb, pa) = if is_dot {
-                            (255u32, 255u32, 255u32, 245u32)
-                        } else if is_ring {
-                            (255u32, 255u32, 255u32, 180u32)
-                        } else {
-                            (r as u32, g as u32, b as u32, 255u32)
-                        };
-                        (pa << 24) | (pr << 16) | (pg << 8) | pb
-                    } else {
-                        0u32
-                    };
-                    pixels[(y * SIZE + x) as usize] = px;
-                }
+            for (dst, src) in pixels.iter_mut().zip(rgba.chunks_exact(4)) {
+                let a = src[3] as u32;
+                // Premultiply RGB by alpha for clean Windows 11 alpha-blended HICON edges on light/dark taskbars.
+                let pr = (src[0] as u32 * a + 127) / 255;
+                let pg = (src[1] as u32 * a + 127) / 255;
+                let pb = (src[2] as u32 * a + 127) / 255;
+                *dst = (a << 24) | (pr << 16) | (pg << 8) | pb;
             }
         }
 

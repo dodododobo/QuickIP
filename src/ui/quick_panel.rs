@@ -31,6 +31,8 @@ pub struct QuickPanelState {
     pub temp_ip: String,
     pub temp_mask: String,
     pub temp_error: Option<String>,
+    pub dwm_synced: Option<(bool, bool)>,
+    pub dwm_translucent: bool,
 }
 
 impl Default for QuickPanelState {
@@ -45,6 +47,8 @@ impl Default for QuickPanelState {
             temp_ip: String::new(),
             temp_mask: "255.255.255.0".to_string(),
             temp_error: None,
+            dwm_synced: None,
+            dwm_translucent: false,
         }
     }
 }
@@ -91,7 +95,8 @@ pub fn show_quick_panel_viewport(
         .with_resizable(false)
         .with_always_on_top()
         .with_taskbar(false)
-        .with_decorations(false);
+        .with_decorations(false)
+        .with_transparent(cfg!(windows));
 
     if let Some(a) = state.anchor {
         let ppp = ctx.pixels_per_point().max(0.5);
@@ -117,6 +122,24 @@ pub fn show_quick_panel_viewport(
     }
 
     ctx.show_viewport_immediate(id, builder, |ctx, _class| {
+        if state.dwm_synced != Some((tokens.dark, tokens.translucent)) {
+            let applied = crate::platform::dwm::apply_popup_acrylic_by_title(
+                "QuickIP 快捷面板",
+                tokens.dark,
+                tokens.translucent,
+            );
+            state.dwm_translucent = tokens.translucent && applied;
+            let retry_window_over = state
+                .opened_at
+                .map(|t| t.elapsed() > Duration::from_millis(600))
+                .unwrap_or(true);
+            if applied || !tokens.translucent || !cfg!(windows) || retry_window_over {
+                state.dwm_synced = Some((tokens.dark, tokens.translucent));
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused {
             state.had_focus = true;
@@ -132,16 +155,37 @@ pub fn show_quick_panel_viewport(
             return;
         }
 
+        let (outer_fill, header_fill, body_fill, outer_stroke) = if state.dwm_translucent {
+            let header = if tokens.dark {
+                Color32::from_rgba_unmultiplied(24, 26, 32, 72)
+            } else {
+                Color32::from_rgba_unmultiplied(248, 250, 254, 138)
+            };
+            let stroke_col = if tokens.glass_rim_enabled {
+                tokens.glass_rim_stroke
+            } else {
+                tokens.control_stroke
+            };
+            (Color32::TRANSPARENT, header, tokens.layer_bg, stroke_col)
+        } else {
+            (
+                tokens.dialog_footer_bg,
+                tokens.dialog_footer_bg,
+                tokens.dialog_bg,
+                tokens.control_stroke,
+            )
+        };
+
         let outer = Frame::new()
-            .fill(tokens.shell_bg)
-            .stroke(Stroke::new(1.0_f32, tokens.control_stroke))
+            .fill(outer_fill)
+            .stroke(Stroke::new(1.0_f32, outer_stroke))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(0));
 
         egui::CentralPanel::default().frame(outer).show(ctx, |ui| {
             // Top Shell Header Band
-            Frame::new()
-                .fill(tokens.shell_bg)
+            let header_resp = Frame::new()
+                .fill(header_fill)
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -170,6 +214,13 @@ pub fn show_quick_panel_viewport(
                         });
                     });
                 });
+            if state.dwm_translucent && tokens.glass_rim_enabled {
+                let r = header_resp.response.rect;
+                ui.painter().line_segment(
+                    [pos2(r.left() + 8.0, r.top() + 1.0), pos2(r.right() - 8.0, r.top() + 1.0)],
+                    Stroke::new(1.0_f32, tokens.glass_rim_top),
+                );
+            }
 
             let div_rect =
                 Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 1.0_f32));
@@ -178,7 +229,7 @@ pub fn show_quick_panel_viewport(
 
             // Main Layer Body
             Frame::new()
-                .fill(tokens.layer_bg)
+                .fill(body_fill)
                 .corner_radius(CornerRadius {
                     nw: 0,
                     ne: 0,

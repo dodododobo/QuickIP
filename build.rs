@@ -9,9 +9,9 @@ fn main() {
         res.set_icon("QuickIP.ico");
         res.set_manifest_file("app.manifest");
         res.set("ProductName", "QuickIP");
-        res.set("FileDescription", "QuickIP v2.0 - Windows 网络配置与现场诊断工具");
-        res.set("FileVersion", "2.0.0.0");
-        res.set("ProductVersion", "2.0.0.0");
+        res.set("FileDescription", "QuickIP v2.2 - Windows 11 WinUI 3 极速网络配置与现场诊断工具");
+        res.set("FileVersion", "2.2.0.0");
+        res.set("ProductVersion", "2.2.0.0");
 
         if let Err(err) = res.compile() {
             println!("cargo:warning=Skipping Windows resource embedding (windres/rc unavailable): {err}");

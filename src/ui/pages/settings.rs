@@ -2,15 +2,15 @@
 //!
 //! Uses authentic Windows 11 Settings `SettingsCard`, `ToggleSwitch`, and `SettingsExpander`.
 
-use crate::model::ThemeMode;
+use crate::model::{ThemeMode, WindowMaterial};
 use crate::ui::controls::{
-    winui_seg_btn, winui_segmented_track, winui_settings_card, winui_settings_expander,
-    winui_toggle_switch, FluentIcon,
+    winui_badge, winui_seg_btn, winui_segmented_track, winui_settings_card,
+    winui_settings_expander, winui_toggle_switch, FluentIcon,
 };
 use crate::ui::pages::render_status_infobar;
 use crate::ui::tokens::WinUiTokens;
 use crate::ui::view_model::{InfoBarSeverity, QuickIpViewModel};
-use egui::{vec2, Color32, Frame, Margin, RichText, Ui};
+use egui::{vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Stroke, Ui};
 
 pub fn render(ctx: &egui::Context, ui: &mut Ui, tokens: &WinUiTokens, vm: &mut QuickIpViewModel) {
     Frame::new()
@@ -62,6 +62,241 @@ pub fn render(ctx: &egui::Context, ui: &mut Ui, tokens: &WinUiTokens, vm: &mut Q
                     );
                     if theme_changed {
                         vm.save_preferences();
+                    }
+
+                    ui.add_space(8.0);
+
+                    // Window Material 5-Tier DWM Expander
+                    let cur_material = vm.prefs.material;
+                    let mut next_material = cur_material;
+                    let mut next_translucency = vm.prefs.material_translucency.clamp(15, 90);
+                    let mut next_rim = vm.prefs.glass_rim_highlight;
+                    let mut recheck_clicked = false;
+                    let mut exp_material = vm.exp_material;
+                    let report_applied = vm.backdrop_report.applied;
+                    let report_summary = vm.backdrop_report.summary.clone();
+
+                    let (status_lbl, status_bg, status_fg) = if cur_material == WindowMaterial::Solid {
+                        ("实色模式", tokens.subtle_hover, tokens.text_secondary)
+                    } else if report_applied {
+                        ("DWM 已生效", tokens.success_bg, tokens.success)
+                    } else {
+                        ("已安全退回实色", tokens.warning_bg, tokens.warning)
+                    };
+
+                    winui_settings_expander(
+                        ui,
+                        tokens,
+                        None,
+                        "窗口材质",
+                        "Windows 11 原生 DWM 云母 / 亚克力 / 液态玻璃（系统不支持时自动安全退回实色）",
+                        &mut exp_material,
+                        |ui| {
+                            winui_badge(ui, status_lbl, status_bg, status_fg);
+                        },
+                        |ui| {
+                            // 5-tier material selector bar
+                            ui.columns(5, |cols| {
+                                for (idx, mat) in WindowMaterial::ALL.into_iter().enumerate() {
+                                    let selected = cur_material == mat;
+                                    let fill = if selected {
+                                        tokens.accent_soft
+                                    } else {
+                                        tokens.control_bg
+                                    };
+                                    let stroke = if selected {
+                                        Stroke::new(1.5_f32, tokens.accent)
+                                    } else {
+                                        Stroke::new(1.0_f32, tokens.control_stroke)
+                                    };
+                                    let fg = if selected {
+                                        tokens.accent
+                                    } else {
+                                        tokens.text
+                                    };
+                                    let mut label = RichText::new(mat.label()).size(12.5).color(fg);
+                                    if selected {
+                                        label = label.strong();
+                                    }
+                                    let w = cols[idx].available_width();
+                                    if cols[idx]
+                                        .add(
+                                            egui::Button::new(label)
+                                                .fill(fill)
+                                                .stroke(stroke)
+                                                .corner_radius(CornerRadius::same(5))
+                                                .min_size(vec2(w, 32.0)),
+                                        )
+                                        .clicked()
+                                        && !selected
+                                    {
+                                        next_material = mat;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(10.0);
+
+                            if cur_material.supports_glass_controls() {
+                                Frame::new()
+                                    .fill(tokens.card_secondary_bg)
+                                    .stroke(Stroke::new(1.0_f32, tokens.card_stroke))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.columns(2, |cols| {
+                                            cols[0].horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("玻璃通透度")
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(tokens.text),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{next_translucency}%"
+                                                            ))
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .color(tokens.accent),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            cols[0].add_space(4.0);
+                                            let slider_w =
+                                                (cols[0].available_width() - 8.0).max(110.0);
+                                            cols[0].spacing_mut().slider_width = slider_w;
+                                            cols[0].add(
+                                                egui::Slider::new(&mut next_translucency, 15..=90)
+                                                    .show_value(false),
+                                            );
+
+                                            cols[1].horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new("玻璃高光边框")
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(tokens.text),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new("1px 顶部高光折射边线")
+                                                            .size(11.5)
+                                                            .color(tokens.text_secondary),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        winui_toggle_switch(
+                                                            ui,
+                                                            tokens,
+                                                            &mut next_rim,
+                                                            true,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(if next_rim {
+                                                                "开"
+                                                            } else {
+                                                                "关"
+                                                            })
+                                                            .size(12.0)
+                                                            .color(tokens.text_secondary),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    });
+                            } else {
+                                let hint = match cur_material {
+                                    WindowMaterial::Solid => {
+                                        "纯实色不透明 WinUI 3 表面，零透明合成开销，适合远程桌面或高对比度场景。"
+                                    }
+                                    WindowMaterial::Mica => {
+                                        "Windows 11 官方默认云母（DWMSBT_MAINWINDOW），柔和采样桌面壁纸并保持低功耗与高可读性。"
+                                    }
+                                    WindowMaterial::MicaAlt => {
+                                        "Windows 11 标签页级深层云母（DWMSBT_TABBEDWINDOW），桌面色彩渗透更显著。"
+                                    }
+                                    _ => "",
+                                };
+                                ui.label(
+                                    RichText::new(hint)
+                                        .size(12.0)
+                                        .color(tokens.text_secondary),
+                                );
+                            }
+
+                            ui.add_space(10.0);
+                            let div = Rect::from_min_size(
+                                ui.cursor().min,
+                                vec2(ui.available_width(), 1.0_f32),
+                            );
+                            ui.painter().rect_filled(div, 0.0, tokens.divider);
+                            ui.allocate_space(vec2(ui.available_width(), 8.0));
+
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("DWM 诊断：{report_summary}"))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(tokens.text_secondary),
+                                    );
+                                    let flyout_desc = if tokens.translucent {
+                                        "托盘快捷面板：Win11 Popup 亚克力（已同步启用）"
+                                    } else {
+                                        "托盘快捷面板：实色不透明模式"
+                                    };
+                                    ui.label(
+                                        RichText::new(flyout_desc)
+                                            .size(11.5)
+                                            .color(tokens.text_tertiary),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new("重检 DWM")
+                                                .min_size(vec2(78.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        recheck_clicked = true;
+                                    }
+                                });
+                            });
+                        },
+                    );
+                    vm.exp_material = exp_material;
+
+                    let mut mat_prefs_dirty = false;
+                    if next_material != cur_material {
+                        vm.prefs.material = next_material;
+                        if next_material == WindowMaterial::LiquidGlass {
+                            vm.prefs.glass_rim_highlight = true;
+                        }
+                        mat_prefs_dirty = true;
+                    }
+                    if next_translucency != vm.prefs.material_translucency {
+                        vm.prefs.material_translucency = next_translucency;
+                        mat_prefs_dirty = true;
+                    }
+                    if next_rim != vm.prefs.glass_rim_highlight {
+                        vm.prefs.glass_rim_highlight = next_rim;
+                        mat_prefs_dirty = true;
+                    }
+                    if mat_prefs_dirty {
+                        vm.save_preferences();
+                    }
+                    if recheck_clicked {
+                        vm.force_dwm_recheck = true;
                     }
 
                     ui.add_space(16.0);

@@ -321,7 +321,7 @@ pub fn render(ctx: &egui::Context, ui: &mut Ui, tokens: &WinUiTokens, vm: &mut Q
     ui.allocate_space(vec2(ui.available_width(), 1.0_f32));
 
     Frame::new()
-        .fill(tokens.shell_bg)
+        .fill(tokens.footer_bg)
         .inner_margin(Margin::symmetric(20, 0))
         .show(ui, |ui| {
             ui.set_min_height((footer_h - 1.0).max(46.0));

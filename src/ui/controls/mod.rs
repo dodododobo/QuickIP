@@ -18,24 +18,82 @@ use egui::{
 };
 pub use icons::{draw_fluent_icon_in_rect, paint_fluent_icon, FluentIcon};
 
-/// Paints the compact QuickIP two-way swap arrow brand icon in the active system accent color.
+/// Paints QuickIP's Minimal C (Dual Swap Wings) icon directly on a transparent canvas using a gradient mesh.
 pub fn paint_brand_badge(ui: &mut Ui, tokens: &WinUiTokens, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, (size * 0.24).round(), tokens.accent);
+    let scale = 0.88_f32;
+    let k = size / 256.0;
+    let pt = |x: f32, y: f32| {
+        pos2(
+            rect.left() + (128.0 + (x - 128.0) * scale) * k,
+            rect.top() + (128.0 + (y - 128.0) * scale) * k,
+        )
+    };
 
-    let s = size / 24.0;
-    let pt = |x: f32, y: f32| pos2(rect.left() + x * s, rect.top() + y * s);
-    let stroke = Stroke::new((2.1_f32 * s).max(1.3_f32), tokens.accent_text);
+    let upper_c = if tokens.dark {
+        Color32::from_rgb(0x42, 0xD8, 0xFC)
+    } else {
+        Color32::from_rgb(0x1E, 0xBD, 0xF4)
+    };
+    let upper_tip_c = if tokens.dark {
+        Color32::from_rgb(0x70, 0xE6, 0xFF)
+    } else {
+        Color32::from_rgb(0x38, 0xCF, 0xFA)
+    };
+    let lower_tail_c = Color32::from_rgb(0x16, 0x98, 0xEC);
+    let lower_tip_c = Color32::from_rgb(0x00, 0x58, 0xB8);
 
-    ui.painter()
-        .line_segment([pt(5.0, 9.0), pt(19.0, 9.0)], stroke);
-    ui.painter()
-        .line_segment([pt(19.0, 9.0), pt(15.0, 5.0)], stroke);
-    ui.painter()
-        .line_segment([pt(19.0, 15.0), pt(5.0, 15.0)], stroke);
-    ui.painter()
-        .line_segment([pt(5.0, 15.0), pt(9.0, 19.0)], stroke);
+    let add_wing = |mesh: &mut egui::epaint::Mesh,
+                    mirror: bool,
+                    tail_col: Color32,
+                    tip_col: Color32| {
+        let m = |x: f32, y: f32| -> egui::Pos2 {
+            if mirror {
+                pt(256.0 - x, 256.0 - y)
+            } else {
+                pt(x, y)
+            }
+        };
+        // Bezier rounded tail points from (56, 126) -> (44, 102)
+        let bez = [
+            (56.0, 126.0),
+            (46.0, 126.5),
+            (38.8, 120.5),
+            (37.5, 111.5),
+            (40.2, 104.8),
+            (44.0, 102.0),
+        ];
+        let base_idx = mesh.vertices.len() as u32;
+        for (bx, by) in bez {
+            mesh.colored_vertex(m(bx, by), tail_col);
+        }
+        let i_p1 = mesh.vertices.len() as u32;
+        mesh.colored_vertex(m(156.0, 64.0), tip_col);
+        let i_p2 = mesh.vertices.len() as u32;
+        mesh.colored_vertex(m(142.0, 36.0), tip_col);
+        let i_p3 = mesh.vertices.len() as u32;
+        mesh.colored_vertex(m(220.0, 74.0), tip_col);
+        let i_p4 = mesh.vertices.len() as u32;
+        mesh.colored_vertex(m(166.0, 134.0), tip_col);
+        let i_p5 = mesh.vertices.len() as u32;
+        mesh.colored_vertex(m(164.0, 104.0), tail_col);
+
+        // Convex shaft fan anchored at i_p5 (164, 104)
+        for k_i in 0..(bez.len() as u32 - 1) {
+            mesh.add_triangle(i_p5, base_idx + k_i, base_idx + k_i + 1);
+        }
+        mesh.add_triangle(i_p5, base_idx + (bez.len() as u32 - 1), i_p1);
+
+        // Exact 3-triangle partition of arrowhead around tip i_p3
+        mesh.add_triangle(i_p1, i_p2, i_p3);
+        mesh.add_triangle(i_p1, i_p3, i_p5);
+        mesh.add_triangle(i_p5, i_p3, i_p4);
+    };
+
+    let mut mesh = egui::epaint::Mesh::default();
+    add_wing(&mut mesh, true, lower_tail_c, lower_tip_c);
+    add_wing(&mut mesh, false, upper_c, upper_tip_c);
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 /// WinUI 3 NavigationView hamburger toggle button (`32x32`).
@@ -188,14 +246,14 @@ pub fn winui_badge(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) {
     ui.painter().galley(rect.min + pad, galley, fg);
 }
 
-/// WinUI 3 Surface Card container (`CardBackgroundFillColorDefault` + `CardStrokeColorDefault`).
+/// WinUI 3 Surface Card container (`CardBackgroundFillColorDefault` + `CardStrokeColorDefault` + optional Liquid Glass top rim).
 pub fn winui_surface_card<R>(
     ui: &mut Ui,
     tokens: &WinUiTokens,
     padding: Margin,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    Frame::new()
+    let resp = Frame::new()
         .fill(tokens.card_bg)
         .stroke(Stroke::new(1.0_f32, tokens.card_stroke))
         .corner_radius(CornerRadius::same(6))
@@ -203,7 +261,15 @@ pub fn winui_surface_card<R>(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui)
-        })
+        });
+    if tokens.glass_rim_enabled {
+        let r = resp.response.rect;
+        ui.painter().line_segment(
+            [pos2(r.left() + 6.0, r.top() + 1.0), pos2(r.right() - 6.0, r.top() + 1.0)],
+            Stroke::new(1.0_f32, tokens.glass_rim_top),
+        );
+    }
+    resp
 }
 
 /// Authentic Microsoft WinUI 3 `SettingsCard` with optional Fluent icon, title, subtitle, and right control.
@@ -262,7 +328,7 @@ pub fn winui_settings_expander(
     add_header_right: impl FnOnce(&mut Ui),
     add_body: impl FnOnce(&mut Ui),
 ) {
-    Frame::new()
+    let outer = Frame::new()
         .fill(tokens.card_bg)
         .stroke(Stroke::new(1.0_f32, tokens.card_stroke))
         .corner_radius(CornerRadius::same(6))
@@ -349,6 +415,13 @@ pub fn winui_settings_expander(
                     });
             }
         });
+    if tokens.glass_rim_enabled {
+        let r = outer.response.rect;
+        ui.painter().line_segment(
+            [pos2(r.left() + 6.0, r.top() + 1.0), pos2(r.right() - 6.0, r.top() + 1.0)],
+            Stroke::new(1.0_f32, tokens.glass_rim_top),
+        );
+    }
 }
 
 /// Authentic Windows 11 WinUI 3 `ToggleSwitch` (`40x20` capsule with inner circle thumb).
@@ -455,7 +528,7 @@ pub fn winui_seg_btn(ui: &mut Ui, tokens: &WinUiTokens, selected: bool, label: &
 /// WinUI 3 Segmented track wrapper.
 pub fn winui_segmented_track(ui: &mut Ui, tokens: &WinUiTokens, add_buttons: impl FnOnce(&mut Ui)) {
     Frame::new()
-        .fill(tokens.shell_bg)
+        .fill(tokens.card_secondary_bg)
         .stroke(Stroke::new(1.0_f32, tokens.card_stroke))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::same(2))
@@ -716,7 +789,7 @@ pub fn winui_content_dialog(
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(
             Frame::new()
-                .fill(tokens.card_bg)
+                .fill(tokens.dialog_bg)
                 .stroke(Stroke::new(1.0_f32, tokens.control_stroke))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(0)),

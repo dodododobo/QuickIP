@@ -3,11 +3,12 @@
 //! Decouples application state, background worker orchestration, tray/network event pumping,
 //! profile validation, and command dispatch from the NavigationView page views.
 
-use crate::model::{ipv4, Address, Backup, NetConfig, Preferences, Storage, ThemeMode};
+use crate::model::{ipv4, Address, Backup, NetConfig, Preferences, Storage, ThemeMode, WindowMaterial};
 use crate::network::{
     apply_config, create_default_backend, AdapterInfo, AdapterSnapshot, ArpEntry, NetworkBackend,
     PingSummary, ScanResult,
 };
+use crate::platform::dwm::BackdropReport;
 use crate::platform::system::{
     is_startup_task_enabled, is_system_dark_mode, pick_json_open_file, pick_json_save_file,
     set_startup_task, NetworkChangeWatcher,
@@ -155,6 +156,13 @@ pub struct QuickIpViewModel {
     pub exp_ip: bool,
     pub exp_dns: bool,
     pub exp_cli: bool,
+    pub exp_material: bool,
+
+    // DWM Backdrop & Framebuffer Transparency State
+    pub backdrop_report: BackdropReport,
+    pub last_material: Option<WindowMaterial>,
+    pub force_dwm_recheck: bool,
+    pub active_clear_color: [f32; 4],
 
     // Inline InfoBar & Dialogs & Tray Flyout
     pub info_bar: Option<InfoBarState>,
@@ -208,6 +216,8 @@ impl QuickIpViewModel {
             String::new()
         };
 
+        let initial_report = BackdropReport::solid(0, false);
+
         let mut vm = Self {
             storage,
             backend,
@@ -240,6 +250,11 @@ impl QuickIpViewModel {
             exp_ip: true,
             exp_dns: true,
             exp_cli: true,
+            exp_material: true,
+            backdrop_report: initial_report,
+            last_material: None,
+            force_dwm_recheck: true,
+            active_clear_color: [0.0, 0.0, 0.0, 0.0],
             info_bar: None,
             pending_confirm: None,
             diagnostics: DiagnosticsState::default(),
@@ -1049,6 +1064,7 @@ impl QuickIpViewModel {
                         self.quick_panel.opened_at = Some(Instant::now());
                         self.quick_panel.had_focus = false;
                         self.quick_panel.show_temp_form = false;
+                        self.quick_panel.dwm_synced = None;
                         self.trigger_refresh(ctx);
                     }
                 }
