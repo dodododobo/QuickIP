@@ -1,8 +1,8 @@
 [package]
 name = "quickip"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
-description = "QuickIP v2.0 - Native Rust Windows IPv4/DNS & Network Diagnostics Utility"
+description = "QuickIP v2.1 - Native Rust Windows 11 WinUI 3 IPv4/DNS & Network Diagnostics Utility"
 authors = ["QuickIP"]
 
 [[bin]]

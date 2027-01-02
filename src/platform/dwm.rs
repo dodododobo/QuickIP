@@ -27,9 +27,9 @@ pub fn apply_winui_mica(frame: &eframe::Frame, dark: bool) {
             std::mem::size_of::<i32>() as u32,
         );
 
-        // Match native Windows 11 titlebar color seamlessly to WinUI 3 shell_bg (#EEF2F7 light / #1E2024 dark)
+        // Match native Windows 11 titlebar color seamlessly to WinUI 3 SolidBackgroundFillColorBase (#F3F3F3 light / #202020 dark)
         // DWMWA_CAPTION_COLOR expects COLORREF (0x00BBGGRR)
-        let caption_color: u32 = if dark { 0x0024_201E } else { 0x00F7_F2EE };
+        let caption_color: u32 = if dark { 0x0020_2020 } else { 0x00F3_F3F3 };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_CAPTION_COLOR,

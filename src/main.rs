@@ -7,7 +7,7 @@ mod platform;
 mod ui;
 
 use crate::platform::system::{acquire_single_instance, attach_parent_console};
-use crate::ui::theme::build_app_icon;
+use crate::ui::tokens::build_app_icon;
 use crate::ui::QuickIpApp;
 
 fn main() -> eframe::Result<()> {
@@ -37,8 +37,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("QuickIP")
             .with_icon(build_app_icon())
-            .with_inner_size([940.0, 650.0])
-            .with_min_inner_size([820.0, 560.0]),
+            .with_inner_size([1000.0, 660.0])
+            .with_min_inner_size([860.0, 580.0]),
         ..Default::default()
     };
 

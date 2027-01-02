@@ -15,7 +15,7 @@ pub enum CliCommand {
 }
 
 const HELP_TEXT: &str = "\
-QuickIP v2.0 - Windows 11 原生网络配置工具
+QuickIP v2.1 - Windows 11 原生 WinUI 3 网络配置工具
 
 用法:
   QuickIP.exe                                               启动图形界面

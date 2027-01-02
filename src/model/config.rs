@@ -264,7 +264,6 @@ impl Storage {
         Self::new(target)
     }
 
-    #[allow(dead_code)]
     pub fn folder(&self) -> &Path {
         &self.folder
     }
