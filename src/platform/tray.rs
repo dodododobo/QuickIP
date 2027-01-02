@@ -24,6 +24,24 @@ impl TrayController {
         }
     }
 
+    pub fn set_main_hwnd(&self, hwnd: isize) {
+        #[cfg(windows)]
+        self.inner.set_main_hwnd(hwnd);
+        #[cfg(not(windows))]
+        {
+            let _ = hwnd;
+        }
+    }
+
+    pub fn set_busy(&self, busy: bool) {
+        #[cfg(windows)]
+        self.inner.set_busy(busy);
+        #[cfg(not(windows))]
+        {
+            let _ = busy;
+        }
+    }
+
     pub fn update(&self, status: TrayStatus, tooltip: &str) {
         #[cfg(windows)]
         self.inner.update(status, tooltip);
@@ -52,6 +70,7 @@ impl TrayController {
 mod win {
     use super::*;
     use crate::platform::TrayAnchor;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use windows::core::PCWSTR;
@@ -68,13 +87,14 @@ mod win {
         NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
-        TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON, ICONINFO, MF_SEPARATOR, MF_STRING,
-        MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        AppendMenuW, BringWindowToTop, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+        DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
+        GetMessageW, GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindowAsync,
+        TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON, ICONINFO,
+        MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 41;
@@ -102,6 +122,8 @@ mod win {
         tx: Sender<TrayEvent>,
         egui_ctx: egui::Context,
         shared: Arc<Mutex<SharedTrayState>>,
+        main_hwnd: Arc<AtomicIsize>,
+        busy_flag: Arc<AtomicBool>,
         taskbar_created_msg: u32,
         activate_msg: u32,
         nid: NOTIFYICONDATAW,
@@ -116,21 +138,27 @@ mod win {
     pub struct WinTrayHandle {
         hwnd: Arc<Mutex<Option<isize>>>,
         shared: Arc<Mutex<SharedTrayState>>,
+        main_hwnd: Arc<AtomicIsize>,
+        busy_flag: Arc<AtomicBool>,
     }
 
     impl WinTrayHandle {
         pub fn spawn(tx: Sender<TrayEvent>, egui_ctx: egui::Context) -> Self {
             let shared = Arc::new(Mutex::new(SharedTrayState {
                 status: TrayStatus::Disconnected,
-                tooltip: "QuickIP v2.0".to_string(),
+                tooltip: "QuickIP".to_string(),
                 balloon_title: String::new(),
                 balloon_body: String::new(),
                 balloon_error: false,
             }));
             let hwnd_holder = Arc::new(Mutex::new(None));
+            let main_hwnd = Arc::new(AtomicIsize::new(0));
+            let busy_flag = Arc::new(AtomicBool::new(false));
 
             let shared_bg = Arc::clone(&shared);
             let hwnd_bg = Arc::clone(&hwnd_holder);
+            let main_hwnd_bg = Arc::clone(&main_hwnd);
+            let busy_flag_bg = Arc::clone(&busy_flag);
 
             thread::spawn(move || unsafe {
                 let hinstance = GetModuleHandleW(None).unwrap_or_default();
@@ -213,6 +241,8 @@ mod win {
                     tx,
                     egui_ctx,
                     shared: shared_bg,
+                    main_hwnd: main_hwnd_bg,
+                    busy_flag: busy_flag_bg,
                     taskbar_created_msg: taskbar_msg,
                     activate_msg,
                     nid,
@@ -243,7 +273,19 @@ mod win {
             Self {
                 hwnd: hwnd_holder,
                 shared,
+                main_hwnd,
+                busy_flag,
             }
+        }
+
+        pub fn set_main_hwnd(&self, hwnd: isize) {
+            if hwnd != 0 {
+                self.main_hwnd.store(hwnd, Ordering::Relaxed);
+            }
+        }
+
+        pub fn set_busy(&self, busy: bool) {
+            self.busy_flag.store(busy, Ordering::Relaxed);
         }
 
         pub fn update(&self, status: TrayStatus, tooltip: &str) {
@@ -295,6 +337,64 @@ mod win {
         }
     }
 
+    unsafe fn wake_main_window(hwnd_raw: isize, reveal: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let main_hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        if reveal {
+            let _ = ShowWindowAsync(main_hwnd, SW_SHOW);
+            let _ = ShowWindowAsync(main_hwnd, SW_RESTORE);
+            let _ = BringWindowToTop(main_hwnd);
+            let _ = SetForegroundWindow(main_hwnd);
+        }
+        // Explicitly enqueue WM_PAINT so winit delivers WindowEvent::RedrawRequested
+        // even while the main window is hidden (SW_HIDE suppresses synthetic WM_PAINT).
+        let _ = PostMessageW(main_hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+    }
+
+    unsafe fn dispatch_menu_command(ctx: &mut WindowContext, cmd: usize) {
+        let main_hwnd = ctx.main_hwnd.load(Ordering::Relaxed);
+        match cmd {
+            CMD_OPEN_MAIN => {
+                let _ = ctx.tx.send(TrayEvent::ShowMainWindow);
+                wake_main_window(main_hwnd, true);
+                ctx.egui_ctx.request_repaint();
+            }
+            CMD_OPEN_QUICK => {
+                let _ = ctx.tx.send(TrayEvent::ToggleQuickPanel(capture_anchor()));
+                wake_main_window(main_hwnd, false);
+                ctx.egui_ctx.request_repaint();
+            }
+            CMD_REFRESH => {
+                let _ = ctx.tx.send(TrayEvent::RefreshAdapters);
+                wake_main_window(main_hwnd, false);
+                ctx.egui_ctx.request_repaint();
+            }
+            CMD_SETTINGS => {
+                let _ = ctx.tx.send(TrayEvent::OpenSettings);
+                wake_main_window(main_hwnd, true);
+                ctx.egui_ctx.request_repaint();
+            }
+            CMD_EXIT => {
+                if ctx.busy_flag.load(Ordering::Relaxed) {
+                    let _ = ctx.tx.send(TrayEvent::ExitApp);
+                    wake_main_window(main_hwnd, true);
+                    ctx.egui_ctx.request_repaint();
+                } else {
+                    // Cleanly remove the tray icon and exit immediately so hidden windows never stall Exit.
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &ctx.nid);
+                    let _ = DestroyIcon(ctx.icon_static);
+                    let _ = DestroyIcon(ctx.icon_dhcp);
+                    let _ = DestroyIcon(ctx.icon_disconnected);
+                    let _ = DestroyIcon(ctx.icon_error);
+                    std::process::exit(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
     unsafe fn capture_anchor() -> Option<TrayAnchor> {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_err() {
@@ -336,8 +436,7 @@ mod win {
             return LRESULT(0);
         }
         if msg == ctx.activate_msg && msg != 0 {
-            let _ = ctx.tx.send(TrayEvent::ShowMainWindow);
-            ctx.egui_ctx.request_repaint();
+            dispatch_menu_command(ctx, CMD_OPEN_MAIN);
             return LRESULT(0);
         }
 
@@ -358,12 +457,14 @@ mod win {
                         let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
                         ctx.after_double_click = true;
                         ctx.pending_anchor = None;
-                        let _ = ctx.tx.send(TrayEvent::ShowMainWindow);
-                        ctx.egui_ctx.request_repaint();
+                        dispatch_menu_command(ctx, CMD_OPEN_MAIN);
                     }
                     WM_RBUTTONUP => {
                         let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
-                        show_context_menu(hwnd);
+                        let cmd = show_context_menu(hwnd);
+                        if cmd != 0 {
+                            dispatch_menu_command(ctx, cmd);
+                        }
                     }
                     _ => {}
                 }
@@ -373,25 +474,16 @@ mod win {
                 if wparam.0 == TIMER_SINGLE_CLICK {
                     let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
                     let anchor = ctx.pending_anchor.take();
+                    let main_hwnd = ctx.main_hwnd.load(Ordering::Relaxed);
                     let _ = ctx.tx.send(TrayEvent::ToggleQuickPanel(anchor));
+                    wake_main_window(main_hwnd, false);
                     ctx.egui_ctx.request_repaint();
                 }
                 LRESULT(0)
             }
             WM_COMMAND => {
                 let cmd = wparam.0 & 0xFFFF;
-                let evt = match cmd {
-                    CMD_OPEN_MAIN => Some(TrayEvent::ShowMainWindow),
-                    CMD_OPEN_QUICK => Some(TrayEvent::ToggleQuickPanel(capture_anchor())),
-                    CMD_REFRESH => Some(TrayEvent::RefreshAdapters),
-                    CMD_SETTINGS => Some(TrayEvent::OpenSettings),
-                    CMD_EXIT => Some(TrayEvent::ExitApp),
-                    _ => None,
-                };
-                if let Some(e) = evt {
-                    let _ = ctx.tx.send(e);
-                    ctx.egui_ctx.request_repaint();
-                }
+                dispatch_menu_command(ctx, cmd);
                 LRESULT(0)
             }
             WM_TRAY_UPDATE => {
@@ -431,9 +523,9 @@ mod win {
         }
     }
 
-    unsafe fn show_context_menu(hwnd: HWND) {
+    unsafe fn show_context_menu(hwnd: HWND) -> usize {
         let Ok(menu) = CreatePopupMenu() else {
-            return;
+            return 0;
         };
         let _ = AppendMenuW(
             menu,
@@ -470,8 +562,19 @@ mod win {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        )
+        .0;
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+        if cmd > 0 { cmd as usize } else { 0 }
     }
 
     unsafe fn create_status_icon(

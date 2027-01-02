@@ -12,7 +12,7 @@ use crate::ui::controls::{
     winui_segmented_track, winui_settings_card, winui_settings_expander, FluentIcon,
 };
 use crate::ui::pages::render_status_infobar;
-use crate::ui::tokens::WinUiTokens;
+use crate::ui::tokens::{WinUiTokens, RADIUS_SURFACE};
 use crate::ui::view_model::{InfoBarSeverity, QuickIpViewModel};
 use egui::{
     vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Stroke, Ui,
@@ -166,7 +166,7 @@ pub fn render(ctx: &egui::Context, ui: &mut Ui, tokens: &WinUiTokens, vm: &mut Q
                             Frame::new()
                                 .fill(tokens.card_bg)
                                 .stroke(Stroke::new(1.0_f32, tokens.card_stroke))
-                                .corner_radius(CornerRadius::same(6))
+                                .corner_radius(CornerRadius::same(RADIUS_SURFACE))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
                                     ui.set_width(master_w - 22.0);
@@ -468,11 +468,11 @@ fn render_detail_editor(ui: &mut Ui, tokens: &WinUiTokens, vm: &mut QuickIpViewM
         |ui| {
             ui.add_enabled_ui(!is_builtin, |ui| {
                 winui_segmented_track(ui, tokens, |ui| {
-                    if winui_seg_btn(ui, tokens, !cur_dhcp, "手动设置") && cur_dhcp {
-                        next_dhcp = Some(false);
-                    }
                     if winui_seg_btn(ui, tokens, cur_dhcp, "自动获取") && !cur_dhcp {
                         next_dhcp = Some(true);
+                    }
+                    if winui_seg_btn(ui, tokens, !cur_dhcp, "手动设置") && cur_dhcp {
+                        next_dhcp = Some(false);
                     }
                 });
             });
@@ -492,6 +492,7 @@ fn render_detail_editor(ui: &mut Ui, tokens: &WinUiTokens, vm: &mut QuickIpViewM
                         vec2(ip_w, 16.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            ui.set_min_width(ip_w);
                             ui.label(
                                 RichText::new("IPv4 地址")
                                     .size(12.0)
@@ -616,11 +617,11 @@ fn render_detail_editor(ui: &mut Ui, tokens: &WinUiTokens, vm: &mut QuickIpViewM
         |ui| {
             ui.add_enabled_ui(!is_builtin, |ui| {
                 winui_segmented_track(ui, tokens, |ui| {
-                    if winui_seg_btn(ui, tokens, cur_manual_dns, "手动设置") && !cur_manual_dns {
-                        next_manual_dns = Some(true);
-                    }
                     if winui_seg_btn(ui, tokens, !cur_manual_dns, "自动获取") && cur_manual_dns {
                         next_manual_dns = Some(false);
+                    }
+                    if winui_seg_btn(ui, tokens, cur_manual_dns, "手动设置") && !cur_manual_dns {
+                        next_manual_dns = Some(true);
                     }
                 });
             });

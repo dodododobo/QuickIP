@@ -1,14 +1,8 @@
-//! Official Microsoft WinUI 3 / Fluent 2 Design Tokens with Argus-inspired 5-tier DWM Material Layers.
+//! Official Microsoft WinUI 3 / Fluent 2 Design Tokens with Native Windows 11 DWM Backdrops.
 //!
-//! - Solid / Fallback:
-//!   - Light: `#F3F3F3` shell -> `#F9F9F9` content frame -> `#FFFFFF` cards
-//!   - Dark:  `#202020` shell -> `#272727` content frame -> `#2D2D2D` cards
-//! - Translucent Windows 11 DWM Backdrops (`Mica` / `MicaAlt` / `Acrylic` / `LiquidGlass`):
-//!   - Shell (`TopBottomPanel` + `SidePanel`): transparent (`alpha = 0`) or ultra-light acrylic frost
-//!     so live DWM Mica/Acrylic shines directly through the window chrome.
-//!   - Content frame (`layer_bg`) & `SettingsCard` (`card_bg`): Argus-calibrated premultiplied-alpha
-//!     luminous veils (e.g. Dark Mica `3.5%` layer / `6.5%` card; Light Mica `50%` layer / `78%` card).
-//!   - Popup menus, tooltips & `ContentDialog` always use crisp opaque `dialog_bg`.
+//! - Unified concentric corner radii: `RADIUS_SURFACE = 12`, `RADIUS_CONTROL = 8`, `RADIUS_INNER = 6`.
+//! - Supports 3 clean appearance modes: Solid (`DWMSBT_NONE`), Mica (`DWMSBT_MAINWINDOW`),
+//!   and Acrylic (`DWMSBT_TRANSIENTWINDOW`), with high-contrast control borders on both Light & Dark backdrops.
 
 use crate::model::WindowMaterial;
 use crate::platform::system::system_accent_rgb;
@@ -16,12 +10,17 @@ use egui::{
     vec2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle,
 };
 
+/// Outer cards, expanders, content grid, dialogs, and tray flyout.
+pub const RADIUS_SURFACE: u8 = 12;
+/// Interactive controls: buttons, text inputs, combo boxes, nav items, profile rows, segmented tracks.
+pub const RADIUS_CONTROL: u8 = 8;
+/// Inner pills inside segmented controls and compact icon buttons.
+pub const RADIUS_INNER: u8 = 6;
+
 #[derive(Debug, Clone, Copy)]
 pub struct WinUiTokens {
     pub dark: bool,
     pub translucent: bool,
-    pub material: WindowMaterial,
-    pub glass_rim_enabled: bool,
     pub shell_bg: Color32,
     pub layer_bg: Color32,
     pub card_bg: Color32,
@@ -29,6 +28,8 @@ pub struct WinUiTokens {
     pub footer_bg: Color32,
     pub dialog_bg: Color32,
     pub dialog_footer_bg: Color32,
+    pub track_bg: Color32,
+    pub input_bg: Color32,
     pub control_bg: Color32,
     pub control_hover: Color32,
     pub subtle_hover: Color32,
@@ -36,8 +37,6 @@ pub struct WinUiTokens {
     pub card_stroke: Color32,
     pub control_stroke: Color32,
     pub control_bottom_stroke: Color32,
-    pub glass_rim_stroke: Color32,
-    pub glass_rim_top: Color32,
     pub divider: Color32,
     pub text: Color32,
     pub text_secondary: Color32,
@@ -56,17 +55,10 @@ pub struct WinUiTokens {
     pub smoke: Color32,
 }
 
-fn lerp_u8(low: u8, high: u8, t: f32) -> u8 {
-    let t = t.clamp(0.0, 1.0);
-    (low as f32 + (high as f32 - low as f32) * t).round().clamp(0.0, 255.0) as u8
-}
-
 impl WinUiTokens {
     pub fn from_appearance(
         dark: bool,
         material: WindowMaterial,
-        translucency_pct: u8,
-        glass_rim_pref: bool,
         backdrop_applied: bool,
     ) -> Self {
         let (accent, accent_text) = resolve_accent(dark);
@@ -74,21 +66,16 @@ impl WinUiTokens {
             accent.r(),
             accent.g(),
             accent.b(),
-            if dark { 40 } else { 28 },
+            if dark { 44 } else { 30 },
         );
 
         let translucent = backdrop_applied && material != WindowMaterial::Solid;
-        let glass_rim_enabled = translucent && material.supports_glass_controls() && glass_rim_pref;
-        // t = 0.0 (denser) .. 1.0 (clearer) mapped from user slider 15%..90%
-        let t = ((translucency_pct.clamp(15, 90) as f32 - 15.0) / 75.0).clamp(0.0, 1.0);
 
         if !translucent {
             if dark {
                 Self {
                     dark: true,
                     translucent: false,
-                    material,
-                    glass_rim_enabled: false,
                     shell_bg: Color32::from_rgb(0x20, 0x20, 0x20),
                     layer_bg: Color32::from_rgb(0x27, 0x27, 0x27),
                     card_bg: Color32::from_rgb(0x2D, 0x2D, 0x2D),
@@ -96,16 +83,16 @@ impl WinUiTokens {
                     footer_bg: Color32::from_rgb(0x20, 0x20, 0x20),
                     dialog_bg: Color32::from_rgb(0x2D, 0x2D, 0x2D),
                     dialog_footer_bg: Color32::from_rgb(0x20, 0x20, 0x20),
-                    control_bg: Color32::from_rgb(0x33, 0x33, 0x33),
-                    control_hover: Color32::from_rgb(0x3B, 0x3B, 0x3B),
+                    track_bg: Color32::from_rgb(0x1C, 0x1C, 0x1C),
+                    input_bg: Color32::from_rgb(0x24, 0x24, 0x24),
+                    control_bg: Color32::from_rgb(0x34, 0x34, 0x34),
+                    control_hover: Color32::from_rgb(0x3D, 0x3D, 0x3D),
                     subtle_hover: Color32::from_rgb(0x2C, 0x2C, 0x2C),
-                    subtle_active: Color32::from_rgb(0x34, 0x34, 0x34),
-                    card_stroke: Color32::from_rgb(0x38, 0x38, 0x38),
-                    control_stroke: Color32::from_rgb(0x46, 0x46, 0x46),
-                    control_bottom_stroke: Color32::from_rgb(0x52, 0x52, 0x52),
-                    glass_rim_stroke: Color32::TRANSPARENT,
-                    glass_rim_top: Color32::TRANSPARENT,
-                    divider: Color32::from_rgb(0x35, 0x35, 0x35),
+                    subtle_active: Color32::from_rgb(0x35, 0x35, 0x35),
+                    card_stroke: Color32::from_rgb(0x3A, 0x3A, 0x3A),
+                    control_stroke: Color32::from_rgb(0x4A, 0x4A, 0x4A),
+                    control_bottom_stroke: Color32::from_rgb(0x5A, 0x5A, 0x5A),
+                    divider: Color32::from_rgb(0x36, 0x36, 0x36),
                     text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
                     text_secondary: Color32::from_rgb(0xC5, 0xC5, 0xC5),
                     text_tertiary: Color32::from_rgb(0x8E, 0x8E, 0x8E),
@@ -126,28 +113,26 @@ impl WinUiTokens {
                 Self {
                     dark: false,
                     translucent: false,
-                    material,
-                    glass_rim_enabled: false,
                     shell_bg: Color32::from_rgb(0xF3, 0xF3, 0xF3),
                     layer_bg: Color32::from_rgb(0xF9, 0xF9, 0xF9),
                     card_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                    card_secondary_bg: Color32::from_rgb(0xF6, 0xF6, 0xF6),
-                    footer_bg: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+                    card_secondary_bg: Color32::from_rgb(0xF5, 0xF7, 0xFA),
+                    footer_bg: Color32::from_rgb(0xF3, 0xF4, 0xF6),
                     dialog_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
                     dialog_footer_bg: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+                    track_bg: Color32::from_rgb(0xEB, 0xEE, 0xF3),
+                    input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
                     control_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                    control_hover: Color32::from_rgb(0xF5, 0xF5, 0xF5),
-                    subtle_hover: Color32::from_rgb(0xEA, 0xEA, 0xEA),
-                    subtle_active: Color32::from_rgb(0xE4, 0xE4, 0xE4),
-                    card_stroke: Color32::from_rgb(0xE0, 0xE0, 0xE0),
-                    control_stroke: Color32::from_rgb(0xD1, 0xD1, 0xD1),
-                    control_bottom_stroke: Color32::from_rgb(0xB5, 0xB5, 0xB5),
-                    glass_rim_stroke: Color32::TRANSPARENT,
-                    glass_rim_top: Color32::TRANSPARENT,
-                    divider: Color32::from_rgb(0xE5, 0xE5, 0xE5),
-                    text: Color32::from_rgb(0x1B, 0x1B, 0x1B),
-                    text_secondary: Color32::from_rgb(0x5D, 0x5D, 0x5D),
-                    text_tertiary: Color32::from_rgb(0x8A, 0x8A, 0x8A),
+                    control_hover: Color32::from_rgb(0xF4, 0xF6, 0xFA),
+                    subtle_hover: Color32::from_rgb(0xE9, 0xEC, 0xF2),
+                    subtle_active: Color32::from_rgb(0xE3, 0xE8, 0xF0),
+                    card_stroke: Color32::from_rgb(0xDC, 0xE0, 0xE8),
+                    control_stroke: Color32::from_rgb(0xC6, 0xCC, 0xD6),
+                    control_bottom_stroke: Color32::from_rgb(0xA6, 0xAE, 0xBC),
+                    divider: Color32::from_rgb(0xE2, 0xE5, 0xEC),
+                    text: Color32::from_rgb(0x18, 0x1B, 0x22),
+                    text_secondary: Color32::from_rgb(0x52, 0x58, 0x66),
+                    text_tertiary: Color32::from_rgb(0x84, 0x8A, 0x96),
                     accent,
                     accent_text,
                     accent_soft,
@@ -163,51 +148,26 @@ impl WinUiTokens {
                 }
             }
         } else if dark {
-            let (shell_bg, layer_bg, card_bg, card_secondary_bg, footer_bg, rim_stroke, rim_top) =
-                match material {
-                    WindowMaterial::Mica => (
-                        Color32::TRANSPARENT,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 9), // Argus 3.5%
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 17), // Argus 6.5%
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 42),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 38),
-                        Color32::TRANSPARENT,
-                        Color32::TRANSPARENT,
-                    ),
-                    WindowMaterial::MicaAlt => (
-                        Color32::TRANSPARENT,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 8),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 46),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 42),
-                        Color32::TRANSPARENT,
-                        Color32::TRANSPARENT,
-                    ),
-                    WindowMaterial::Acrylic => (
-                        Color32::from_rgba_unmultiplied(24, 26, 32, lerp_u8(78, 16, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, lerp_u8(36, 14, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, lerp_u8(50, 22, t)),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 46),
-                        Color32::from_rgba_unmultiplied(18, 20, 26, lerp_u8(90, 44, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 58),
-                    ),
-                    WindowMaterial::LiquidGlass | WindowMaterial::Solid => (
-                        Color32::TRANSPARENT,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, lerp_u8(24, 7, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, lerp_u8(36, 13, t)),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 34),
-                        Color32::from_rgba_unmultiplied(12, 16, 24, lerp_u8(58, 20, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 76),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 118),
-                    ),
-                };
+            let (shell_bg, layer_bg, card_bg, card_secondary_bg, footer_bg) = match material {
+                WindowMaterial::Mica => (
+                    Color32::TRANSPARENT,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 48),
+                    Color32::from_rgba_unmultiplied(16, 18, 24, 96),
+                ),
+                WindowMaterial::Acrylic | WindowMaterial::Solid => (
+                    Color32::from_rgba_unmultiplied(20, 24, 32, 46),
+                    Color32::from_rgba_unmultiplied(28, 32, 42, 92),
+                    Color32::from_rgba_unmultiplied(38, 44, 56, 128),
+                    Color32::from_rgba_unmultiplied(14, 18, 26, 86),
+                    Color32::from_rgba_unmultiplied(18, 22, 30, 140),
+                ),
+            };
 
             Self {
                 dark: true,
                 translucent: true,
-                material,
-                glass_rim_enabled,
                 shell_bg,
                 layer_bg,
                 card_bg,
@@ -215,117 +175,84 @@ impl WinUiTokens {
                 footer_bg,
                 dialog_bg: Color32::from_rgb(0x2B, 0x2D, 0x33),
                 dialog_footer_bg: Color32::from_rgb(0x20, 0x22, 0x27),
-                control_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                control_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                subtle_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 15),
-                subtle_active: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-                card_stroke: if glass_rim_enabled {
-                    rim_stroke
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-                },
-                control_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-                control_bottom_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 52),
-                glass_rim_stroke: rim_stroke,
-                glass_rim_top: rim_top,
-                divider: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                track_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 74),
+                input_bg: Color32::from_rgba_unmultiplied(14, 18, 26, 152),
+                control_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                control_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                subtle_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                subtle_active: Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+                card_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+                control_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 52),
+                control_bottom_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 78),
+                divider: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
                 text: Color32::from_rgb(0xF4, 0xF6, 0xFA),
-                text_secondary: Color32::from_rgb(0xBE, 0xC4, 0xD2),
-                text_tertiary: Color32::from_rgb(0x8A, 0x90, 0x9E),
+                text_secondary: Color32::from_rgb(0xC2, 0xC8, 0xD6),
+                text_tertiary: Color32::from_rgb(0x8C, 0x92, 0xA0),
                 accent,
                 accent_text,
                 accent_soft,
                 success: Color32::from_rgb(0x6C, 0xCB, 0x5F),
-                success_bg: Color32::from_rgba_unmultiplied(35, 58, 35, 225),
+                success_bg: Color32::from_rgba_unmultiplied(35, 58, 35, 228),
                 warning: Color32::from_rgb(0xFC, 0xE1, 0x00),
-                warning_bg: Color32::from_rgba_unmultiplied(67, 53, 25, 232),
+                warning_bg: Color32::from_rgba_unmultiplied(67, 53, 25, 234),
                 danger: Color32::from_rgb(0xFF, 0x99, 0xA4),
-                danger_bg: Color32::from_rgba_unmultiplied(68, 39, 38, 232),
+                danger_bg: Color32::from_rgba_unmultiplied(68, 39, 38, 234),
                 info: Color32::from_rgb(0x60, 0xCD, 0xFF),
-                info_bg: Color32::from_rgba_unmultiplied(29, 53, 72, 228),
+                info_bg: Color32::from_rgba_unmultiplied(29, 53, 72, 230),
                 smoke: Color32::from_black_alpha(150),
             }
         } else {
-            let (shell_bg, layer_bg, card_bg, card_secondary_bg, footer_bg, rim_stroke, rim_top) =
-                match material {
-                    WindowMaterial::Mica => (
-                        Color32::TRANSPARENT,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 128), // Argus 50%
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 199), // Argus 78%
-                        Color32::from_rgba_unmultiplied(246, 248, 252, 160),
-                        Color32::from_rgba_unmultiplied(245, 247, 250, 120),
-                        Color32::TRANSPARENT,
-                        Color32::TRANSPARENT,
-                    ),
-                    WindowMaterial::MicaAlt => (
-                        Color32::TRANSPARENT,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 112), // 44%
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 188), // 74%
-                        Color32::from_rgba_unmultiplied(244, 247, 252, 145),
-                        Color32::from_rgba_unmultiplied(242, 245, 250, 108),
-                        Color32::TRANSPARENT,
-                        Color32::TRANSPARENT,
-                    ),
-                    WindowMaterial::Acrylic => (
-                        Color32::from_rgba_unmultiplied(246, 248, 252, lerp_u8(72, 14, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, lerp_u8(168, 96, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, lerp_u8(216, 158, t)),
-                        Color32::from_rgba_unmultiplied(245, 247, 250, 134),
-                        Color32::from_rgba_unmultiplied(245, 247, 252, lerp_u8(140, 82, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 150),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 200),
-                    ),
-                    WindowMaterial::LiquidGlass | WindowMaterial::Solid => (
-                        Color32::TRANSPARENT,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, lerp_u8(116, 46, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, lerp_u8(178, 102, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, lerp_u8(98, 42, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, lerp_u8(94, 38, t)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 215),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 246),
-                    ),
-                };
+            let (shell_bg, layer_bg, card_bg, card_secondary_bg, footer_bg) = match material {
+                WindowMaterial::Mica => (
+                    Color32::TRANSPARENT,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 148),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 226),
+                    Color32::from_rgba_unmultiplied(240, 244, 250, 200),
+                    Color32::from_rgba_unmultiplied(246, 249, 254, 224),
+                ),
+                WindowMaterial::Acrylic | WindowMaterial::Solid => (
+                    Color32::from_rgba_unmultiplied(246, 249, 254, 52),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 132),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 214),
+                    Color32::from_rgba_unmultiplied(238, 243, 250, 192),
+                    Color32::from_rgba_unmultiplied(245, 248, 253, 216),
+                ),
+            };
 
             Self {
                 dark: false,
                 translucent: true,
-                material,
-                glass_rim_enabled,
                 shell_bg,
                 layer_bg,
                 card_bg,
                 card_secondary_bg,
                 footer_bg,
                 dialog_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                dialog_footer_bg: Color32::from_rgb(0xF3, 0xF3, 0xF3),
-                control_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 196),
-                control_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 232),
-                subtle_hover: Color32::from_rgba_unmultiplied(0, 0, 0, 12),
-                subtle_active: Color32::from_rgba_unmultiplied(0, 0, 0, 20),
-                card_stroke: if glass_rim_enabled {
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 26)
-                } else {
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 24)
-                },
-                control_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 36),
-                control_bottom_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 58),
-                glass_rim_stroke: rim_stroke,
-                glass_rim_top: rim_top,
-                divider: Color32::from_rgba_unmultiplied(0, 0, 0, 22),
-                text: Color32::from_rgb(0x18, 0x1B, 0x22),
-                text_secondary: Color32::from_rgb(0x4E, 0x54, 0x62),
-                text_tertiary: Color32::from_rgb(0x7A, 0x80, 0x8E),
+                dialog_footer_bg: Color32::from_rgb(0xF3, 0xF4, 0xF7),
+                track_bg: Color32::from_rgba_unmultiplied(15, 23, 42, 24),
+                input_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 248),
+                control_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 236),
+                control_hover: Color32::from_rgba_unmultiplied(242, 246, 252, 248),
+                subtle_hover: Color32::from_rgba_unmultiplied(15, 23, 42, 18),
+                subtle_active: Color32::from_rgba_unmultiplied(255, 255, 255, 196),
+                card_stroke: Color32::from_rgba_unmultiplied(15, 23, 42, 38),
+                control_stroke: Color32::from_rgba_unmultiplied(15, 23, 42, 62),
+                control_bottom_stroke: Color32::from_rgba_unmultiplied(15, 23, 42, 92),
+                divider: Color32::from_rgba_unmultiplied(15, 23, 42, 28),
+                text: Color32::from_rgb(0x14, 0x18, 0x20),
+                text_secondary: Color32::from_rgb(0x47, 0x51, 0x63),
+                text_tertiary: Color32::from_rgb(0x74, 0x7D, 0x8C),
                 accent,
                 accent_text,
                 accent_soft,
                 success: Color32::from_rgb(0x0F, 0x7B, 0x0F),
-                success_bg: Color32::from_rgba_unmultiplied(223, 246, 221, 232),
+                success_bg: Color32::from_rgba_unmultiplied(223, 246, 221, 240),
                 warning: Color32::from_rgb(0x9D, 0x5D, 0x00),
-                warning_bg: Color32::from_rgba_unmultiplied(255, 244, 206, 238),
+                warning_bg: Color32::from_rgba_unmultiplied(255, 244, 206, 242),
                 danger: Color32::from_rgb(0xC4, 0x2B, 0x1C),
-                danger_bg: Color32::from_rgba_unmultiplied(253, 231, 233, 238),
+                danger_bg: Color32::from_rgba_unmultiplied(253, 231, 233, 242),
                 info: Color32::from_rgb(0x00, 0x5F, 0xB8),
-                info_bg: Color32::from_rgba_unmultiplied(235, 243, 252, 235),
+                info_bg: Color32::from_rgba_unmultiplied(235, 243, 252, 240),
                 smoke: Color32::from_black_alpha(95),
             }
         }
@@ -384,38 +311,41 @@ impl WinUiTokens {
         // ComboBox popups & tooltips use solid dialog_bg for crisp legibility over any desktop wallpaper.
         visuals.window_fill = self.dialog_bg;
         visuals.window_stroke = Stroke::new(1.0_f32, self.control_stroke);
-        visuals.extreme_bg_color = self.control_bg;
+        visuals.extreme_bg_color = self.input_bg;
         // Never set override_text_color: keeps TextEdit hint_text readable in tertiary grey.
         visuals.override_text_color = None;
         visuals.selection.bg_fill = self.accent_soft;
         visuals.selection.stroke = Stroke::new(1.0_f32, self.accent);
 
+        let ctrl_r = CornerRadius::same(RADIUS_CONTROL);
+
         visuals.widgets.noninteractive.bg_fill = self.shell_bg;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.divider);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text);
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+        visuals.widgets.noninteractive.corner_radius = ctrl_r;
 
         visuals.widgets.inactive.bg_fill = self.control_bg;
         visuals.widgets.inactive.weak_bg_fill = self.control_bg;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.control_stroke);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.text);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+        visuals.widgets.inactive.corner_radius = ctrl_r;
 
         visuals.widgets.hovered.bg_fill = self.control_hover;
         visuals.widgets.hovered.weak_bg_fill = self.control_hover;
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, self.control_bottom_stroke);
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.text);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+        visuals.widgets.hovered.corner_radius = ctrl_r;
 
         visuals.widgets.active.bg_fill = self.subtle_active;
         visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, self.accent);
         visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, self.text);
-        visuals.widgets.active.corner_radius = CornerRadius::same(4);
+        visuals.widgets.active.corner_radius = ctrl_r;
 
         visuals.widgets.open.bg_fill = self.control_bg;
         visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, self.accent);
         visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, self.text);
-        visuals.window_corner_radius = CornerRadius::same(8);
+        visuals.widgets.open.corner_radius = ctrl_r;
+        visuals.window_corner_radius = CornerRadius::same(RADIUS_SURFACE);
 
         style.visuals = visuals;
         ctx.set_style(style);
@@ -705,33 +635,28 @@ mod tests {
     #[test]
     fn test_material_alpha_and_clear_color_invariants() {
         // Solid and fallback modes MUST always be 100% opaque
-        let solid_dark = WinUiTokens::from_appearance(true, WindowMaterial::Solid, 68, true, true);
+        let solid_dark = WinUiTokens::from_appearance(true, WindowMaterial::Solid, true);
         assert!(!solid_dark.translucent);
         assert_eq!(solid_dark.shell_bg.a(), 255);
         assert_eq!(solid_dark.clear_color_rgba()[3], 1.0);
 
-        let fallback = WinUiTokens::from_appearance(true, WindowMaterial::Mica, 68, true, false);
+        let fallback = WinUiTokens::from_appearance(true, WindowMaterial::Mica, false);
         assert!(!fallback.translucent);
         assert_eq!(fallback.shell_bg.a(), 255);
         assert_eq!(fallback.clear_color_rgba()[3], 1.0);
 
         // Live Mica must have 0-alpha shell, low-alpha Argus layer, and transparent clear_color
-        let mica_dark = WinUiTokens::from_appearance(true, WindowMaterial::Mica, 68, true, true);
+        let mica_dark = WinUiTokens::from_appearance(true, WindowMaterial::Mica, true);
         assert!(mica_dark.translucent);
         assert_eq!(mica_dark.shell_bg.a(), 0);
         assert!(mica_dark.layer_bg.a() <= 16);
         assert_eq!(mica_dark.clear_color_rgba(), [0.0, 0.0, 0.0, 0.0]);
-        assert!(!mica_dark.glass_rim_enabled);
 
-        // LiquidGlass must be clearer than Acrylic at the same slider value and honor glass_rim
-        let acrylic = WinUiTokens::from_appearance(false, WindowMaterial::Acrylic, 68, false, true);
-        let glass = WinUiTokens::from_appearance(false, WindowMaterial::LiquidGlass, 68, true, true);
-        assert!(glass.layer_bg.a() < acrylic.layer_bg.a());
-        assert!(glass.card_bg.a() < acrylic.card_bg.a());
-        assert!(!acrylic.glass_rim_enabled);
-        assert!(glass.glass_rim_enabled);
-        // Dialog background must always stay opaque for readability
-        assert_eq!(glass.dialog_bg.a(), 255);
+        // Light Acrylic must keep clearly visible control borders and opaque dialog fill
+        let acrylic_light = WinUiTokens::from_appearance(false, WindowMaterial::Acrylic, true);
+        assert!(acrylic_light.translucent);
+        assert!(acrylic_light.control_stroke.a() >= 55);
+        assert_eq!(acrylic_light.dialog_bg.a(), 255);
     }
 
     #[test]

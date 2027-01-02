@@ -7,7 +7,7 @@ use crate::ui::controls::{
     paint_brand_badge, winui_accent_btn, winui_badge, winui_profile_row, winui_seg_btn,
     winui_segmented_track,
 };
-use crate::ui::tokens::WinUiTokens;
+use crate::ui::tokens::{WinUiTokens, RADIUS_SURFACE};
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Stroke,
     ViewportBuilder, ViewportId,
@@ -159,14 +159,9 @@ pub fn show_quick_panel_viewport(
             let header = if tokens.dark {
                 Color32::from_rgba_unmultiplied(24, 26, 32, 72)
             } else {
-                Color32::from_rgba_unmultiplied(248, 250, 254, 138)
+                Color32::from_rgba_unmultiplied(248, 250, 254, 152)
             };
-            let stroke_col = if tokens.glass_rim_enabled {
-                tokens.glass_rim_stroke
-            } else {
-                tokens.control_stroke
-            };
-            (Color32::TRANSPARENT, header, tokens.layer_bg, stroke_col)
+            (Color32::TRANSPARENT, header, tokens.layer_bg, tokens.control_stroke)
         } else {
             (
                 tokens.dialog_footer_bg,
@@ -179,12 +174,12 @@ pub fn show_quick_panel_viewport(
         let outer = Frame::new()
             .fill(outer_fill)
             .stroke(Stroke::new(1.0_f32, outer_stroke))
-            .corner_radius(CornerRadius::same(8))
+            .corner_radius(CornerRadius::same(RADIUS_SURFACE))
             .inner_margin(Margin::same(0));
 
         egui::CentralPanel::default().frame(outer).show(ctx, |ui| {
             // Top Shell Header Band
-            let header_resp = Frame::new()
+            Frame::new()
                 .fill(header_fill)
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
@@ -214,13 +209,6 @@ pub fn show_quick_panel_viewport(
                         });
                     });
                 });
-            if state.dwm_translucent && tokens.glass_rim_enabled {
-                let r = header_resp.response.rect;
-                ui.painter().line_segment(
-                    [pos2(r.left() + 8.0, r.top() + 1.0), pos2(r.right() - 8.0, r.top() + 1.0)],
-                    Stroke::new(1.0_f32, tokens.glass_rim_top),
-                );
-            }
 
             let div_rect =
                 Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 1.0_f32));
@@ -233,8 +221,8 @@ pub fn show_quick_panel_viewport(
                 .corner_radius(CornerRadius {
                     nw: 0,
                     ne: 0,
-                    sw: 8,
-                    se: 8,
+                    sw: RADIUS_SURFACE,
+                    se: RADIUS_SURFACE,
                 })
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
@@ -270,7 +258,7 @@ pub fn show_quick_panel_viewport(
                     Frame::new()
                         .fill(tokens.card_bg)
                         .stroke(Stroke::new(1.0_f32, tokens.card_stroke))
-                        .corner_radius(CornerRadius::same(6))
+                        .corner_radius(CornerRadius::same(RADIUS_SURFACE))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -433,7 +421,7 @@ pub fn show_quick_panel_viewport(
                         Frame::new()
                             .fill(tokens.card_bg)
                             .stroke(Stroke::new(1.0_f32, tokens.card_stroke))
-                            .corner_radius(CornerRadius::same(6))
+                            .corner_radius(CornerRadius::same(RADIUS_SURFACE))
                             .inner_margin(Margin::same(6))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());

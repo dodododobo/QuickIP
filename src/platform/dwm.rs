@@ -468,12 +468,7 @@ mod tests {
         assert!(evaluate_backdrop_eligibility(WindowMaterial::Mica, 19045, true).is_err());
         assert!(evaluate_backdrop_eligibility(WindowMaterial::Mica, 22631, false).is_err());
 
-        for mat in [
-            WindowMaterial::Mica,
-            WindowMaterial::MicaAlt,
-            WindowMaterial::Acrylic,
-            WindowMaterial::LiquidGlass,
-        ] {
+        for mat in [WindowMaterial::Mica, WindowMaterial::Acrylic] {
             assert!(evaluate_backdrop_eligibility(mat, 22621, true).is_ok());
             assert!(evaluate_backdrop_eligibility(mat, 26100, true).is_ok());
         }

@@ -17,15 +17,14 @@ pub mod view_model;
 use crate::network::{AdapterInfo, LinkStatus};
 use crate::platform::dwm::apply_window_backdrop;
 use crate::ui::controls::{
-    paint_brand_badge, winui_badge, winui_content_dialog, winui_hamburger_btn, winui_nav_item,
-    DialogOutcome, FluentIcon,
+    winui_badge, winui_content_dialog, winui_hamburger_btn, winui_nav_item, DialogOutcome,
+    FluentIcon,
 };
 use crate::ui::quick_panel::show_quick_panel_viewport;
-use crate::ui::tokens::{configure_fonts, WinUiTokens};
+use crate::ui::tokens::{configure_fonts, WinUiTokens, RADIUS_CONTROL, RADIUS_SURFACE};
 use crate::ui::view_model::{NavPage, QuickIpViewModel};
 use egui::{
-    pos2, vec2, Align, CornerRadius, Frame, Layout, Margin, Rect, RichText, Stroke,
-    ViewportCommand,
+    vec2, Align, CornerRadius, Frame, Layout, Margin, Rect, RichText, Stroke, ViewportCommand,
 };
 
 pub struct QuickIpApp {
@@ -46,6 +45,8 @@ impl eframe::App for QuickIpApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.vm.sync_tray_window_handle(frame);
+
         if self.vm.start_hidden_in_tray && !self.vm.applied_initial_hide {
             self.vm.applied_initial_hide = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -58,31 +59,22 @@ impl eframe::App for QuickIpApp {
 
         self.vm.pump_messages(ctx);
         self.vm.maybe_auto_refresh(ctx);
+        self.vm.sync_tray_busy();
 
         let dark = self.vm.resolve_dark();
         let material = self.vm.prefs.material;
-        if self.vm.last_dark != Some(dark)
-            || self.vm.last_material != Some(material)
-            || self.vm.force_dwm_recheck
-        {
+        if self.vm.last_dark != Some(dark) || self.vm.last_material != Some(material) {
             self.vm.last_dark = Some(dark);
             self.vm.last_material = Some(material);
-            self.vm.force_dwm_recheck = false;
             self.vm.backdrop_report = apply_window_backdrop(frame, dark, material);
             self.vm.quick_panel.dwm_synced = None;
         }
 
-        let tokens = WinUiTokens::from_appearance(
-            dark,
-            material,
-            self.vm.prefs.material_translucency,
-            self.vm.prefs.glass_rim_highlight,
-            self.vm.backdrop_report.applied,
-        );
+        let tokens = WinUiTokens::from_appearance(dark, material, self.vm.backdrop_report.applied);
         self.vm.active_clear_color = tokens.clear_color_rgba();
         tokens.apply_to_egui(ctx);
 
-        // 1. Top WinUI 3 Shell Bar (seamless with Windows 11 native titlebar color / DWM backdrop)
+        // 1. Clean WinUI 3 Top Shell Bar (no duplicate QuickIP title or material label)
         egui::TopBottomPanel::top("winui3_shell_header")
             .exact_height(46.0)
             .show_separator_line(false)
@@ -96,21 +88,19 @@ impl eframe::App for QuickIpApp {
                     if winui_hamburger_btn(ui, &tokens) {
                         self.vm.nav_collapsed = !self.vm.nav_collapsed;
                     }
-                    ui.add_space(2.0);
-                    paint_brand_badge(ui, &tokens, 20.0);
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
+                    let page_title = match self.vm.active_page {
+                        NavPage::Profiles => "方案配置",
+                        NavPage::Adapter => "网卡概览",
+                        NavPage::Diagnostics => "现场诊断",
+                        NavPage::Settings => "设置",
+                    };
                     ui.label(
-                        RichText::new("QuickIP")
+                        RichText::new(page_title)
                             .size(13.5)
                             .strong()
                             .color(tokens.text),
                     );
-                    let shell_badge = if tokens.translucent {
-                        tokens.material.badge_label()
-                    } else {
-                        "WinUI 3"
-                    };
-                    winui_badge(ui, shell_badge, tokens.subtle_hover, tokens.text_secondary);
 
                     // Persistent Global Target Adapter Context Switcher
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -173,11 +163,26 @@ impl eframe::App for QuickIpApp {
                             self.vm.select_adapter(ctx, guid);
                         }
 
-                        ui.label(
-                            RichText::new("目标网卡")
-                                .size(12.5)
-                                .color(tokens.text_secondary),
-                        );
+                        if tokens.translucent {
+                            Frame::new()
+                                .fill(tokens.subtle_active)
+                                .stroke(Stroke::new(1.0_f32, tokens.card_stroke))
+                                .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("目标网卡")
+                                            .size(12.0)
+                                            .color(tokens.text),
+                                    );
+                                });
+                        } else {
+                            ui.label(
+                                RichText::new("目标网卡")
+                                    .size(12.5)
+                                    .color(tokens.text_secondary),
+                            );
+                        }
                     });
                 });
             });
@@ -197,13 +202,14 @@ impl eframe::App for QuickIpApp {
                 let collapsed = self.vm.nav_collapsed;
                 let active = self.vm.active_page;
 
-                // Primary NavigationView MenuItems
+                // Primary NavigationView MenuItems (enforce min height so Settings stays pinned at bottom!)
                 let top_h = (ui.available_height() - 52.0).max(120.0);
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), top_h),
                     Layout::top_down(Align::LEFT),
                     |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.set_min_height(top_h);
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         if winui_nav_item(
                             ui,
                             &tokens,
@@ -261,11 +267,11 @@ impl eframe::App for QuickIpApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(tokens.shell_bg).inner_margin(Margin::same(0)))
             .show(ctx, |ui| {
-                let frame_resp = Frame::new()
+                Frame::new()
                     .fill(tokens.layer_bg)
                     .stroke(Stroke::new(1.0_f32, tokens.card_stroke))
                     .corner_radius(CornerRadius {
-                        nw: 8,
+                        nw: RADIUS_SURFACE,
                         ne: 0,
                         sw: 0,
                         se: 0,
@@ -290,18 +296,6 @@ impl eframe::App for QuickIpApp {
                             }
                         }
                     });
-
-                if tokens.glass_rim_enabled {
-                    let r = frame_resp.response.rect;
-                    ui.painter().line_segment(
-                        [pos2(r.left() + 8.0, r.top() + 1.0), pos2(r.right(), r.top() + 1.0)],
-                        Stroke::new(1.0_f32, tokens.glass_rim_top),
-                    );
-                    ui.painter().line_segment(
-                        [pos2(r.left() + 1.0, r.top() + 8.0), pos2(r.left() + 1.0, r.bottom())],
-                        Stroke::new(1.0_f32, tokens.glass_rim_stroke),
-                    );
-                }
             });
 
         // 4. WinUI 3 ContentDialog Confirmation Overlay
@@ -341,10 +335,9 @@ impl eframe::App for QuickIpApp {
             self.vm.handle_quick_panel_action(ctx, action, dark);
         }
 
-        // Ensure immediate DWM backdrop sync if user switched theme/material or clicked Recheck this frame
+        // Ensure immediate DWM backdrop sync if theme or material changed during this frame
         if self.vm.last_material != Some(self.vm.prefs.material)
             || self.vm.last_dark != Some(self.vm.resolve_dark())
-            || self.vm.force_dwm_recheck
         {
             ctx.request_repaint();
         }

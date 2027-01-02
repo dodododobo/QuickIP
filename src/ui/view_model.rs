@@ -156,13 +156,12 @@ pub struct QuickIpViewModel {
     pub exp_ip: bool,
     pub exp_dns: bool,
     pub exp_cli: bool,
-    pub exp_material: bool,
 
     // DWM Backdrop & Framebuffer Transparency State
     pub backdrop_report: BackdropReport,
     pub last_material: Option<WindowMaterial>,
-    pub force_dwm_recheck: bool,
     pub active_clear_color: [f32; 4],
+    pub tray_hwnd_synced: bool,
 
     // Inline InfoBar & Dialogs & Tray Flyout
     pub info_bar: Option<InfoBarState>,
@@ -250,11 +249,10 @@ impl QuickIpViewModel {
             exp_ip: true,
             exp_dns: true,
             exp_cli: true,
-            exp_material: true,
             backdrop_report: initial_report,
             last_material: None,
-            force_dwm_recheck: true,
             active_clear_color: [0.0, 0.0, 0.0, 0.0],
+            tray_hwnd_synced: false,
             info_bar: None,
             pending_confirm: None,
             diagnostics: DiagnosticsState::default(),
@@ -293,6 +291,31 @@ impl QuickIpViewModel {
             ThemeMode::Light => false,
             ThemeMode::System => is_system_dark_mode(),
         }
+    }
+
+    pub fn sync_tray_window_handle(&mut self, frame: &eframe::Frame) {
+        if self.tray_hwnd_synced {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = frame.window_handle() {
+                if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                    self.tray.set_main_hwnd(h.hwnd.get());
+                    self.tray_hwnd_synced = true;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = frame;
+            self.tray_hwnd_synced = true;
+        }
+    }
+
+    pub fn sync_tray_busy(&self) {
+        self.tray.set_busy(self.busy);
     }
 
     pub fn current_adapter(&self) -> Option<&AdapterInfo> {
